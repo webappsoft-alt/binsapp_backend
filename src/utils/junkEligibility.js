@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import Dustbin from "../models/Dustbin.js";
 import JunkRemoval from "../models/JunkRemoval.js";
 import User from "../models/User.js";
+import { quantityExpr } from "./equipmentCounts.js";
 
 export const ACTIVE_VERIFIED_DUMPSTER_FILTER = {
   verify: true,
@@ -164,7 +165,7 @@ export async function getOperatorBinMetricsMap(userIds = []) {
     {
       $group: {
         _id: "$user",
-        activeBinsCount: { $sum: 1 },
+        activeBinsCount: { $sum: quantityExpr },
         binInsuranceFile: {
           $max: {
             $cond: [

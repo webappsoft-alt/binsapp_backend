@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Dustbin from "../../models/Dustbin.js";
 import User from "../../models/User.js";
+import { hydrateUsersEquipmentCounts } from "../../utils/equipmentCounts.js";
 import { invalidateAuthUserCache } from "../../middlewares/auth.js";
 import Order from "../../models/Order.js";
 import logger from "../../config/logger.js";
@@ -117,7 +118,8 @@ class adminService {
         .sort({ createdAt: -1 })
         .skip((page - 1) * limit)
         .limit(limit);
-      const hydratedUsers = await hydrateOperatorsJunkEligibility(users);
+      const eligibilityUsers = await hydrateOperatorsJunkEligibility(users);
+      const hydratedUsers = await hydrateUsersEquipmentCounts(eligibilityUsers);
       const totalUsers = await User.countDocuments(query);
       const pagination = {
         page,

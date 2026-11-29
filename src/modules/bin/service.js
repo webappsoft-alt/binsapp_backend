@@ -12,42 +12,19 @@ import { serviceRejectedTemplate } from "../../utils/emailTemplate.js";
 import redisClient from "../../config/redis.js";
 import mongoose from "mongoose";
 import { io } from "../../socket/socket.js";
+import {
+  quantityExpr,
+  emptyEquipmentCounts,
+  getUsersEquipmentQuantityMap,
+  syncUserEquipmentCounts,
+} from "../../utils/equipmentCounts.js";
 class BinService {
   _isPortaPottyBin(bin) {
     return bin?.portaPotty != null;
   }
 
-  _portaPottyCountFilter(userId, { verify, rejected }) {
-    return {
-      user: userId,
-      verify,
-      rejected,
-      status: "active",
-      portaPotty: { $ne: null },
-    };
-  }
-
   async _syncPortaPottyUserCounts(user) {
-    const ownerId = user._id;
-    user.PortaPottypendingCount = await Dustbin.countDocuments(
-      this._portaPottyCountFilter(ownerId, {
-        verify: false,
-        rejected: false,
-      }),
-    );
-    user.PortaPottyverifyCount = await Dustbin.countDocuments(
-      this._portaPottyCountFilter(ownerId, {
-        verify: true,
-        rejected: false,
-      }),
-    );
-    user.PortaPottyrejectCount = await Dustbin.countDocuments(
-      this._portaPottyCountFilter(ownerId, {
-        verify: false,
-        rejected: true,
-      }),
-    );
-    await user.save();
+    return syncUserEquipmentCounts(user);
   }
 
   _buildDumpsterQuery(baseQuery) {
@@ -76,7 +53,7 @@ class BinService {
   ) {
     const totalQuantityResult = await Dustbin.aggregate([
       { $match: filterQuery },
-      { $group: { _id: null, totalQuantity: { $sum: "$quantity" } } },
+      { $group: { _id: null, totalQuantity: { $sum: quantityExpr } } },
     ]);
 
     let totalQuantity = 0;
@@ -98,7 +75,7 @@ class BinService {
       }
       const totalUserQuantityResult = await Dustbin.aggregate([
         { $match: userMatch },
-        { $group: { _id: null, totalQuantity: { $sum: "$quantity" } } },
+        { $group: { _id: null, totalQuantity: { $sum: quantityExpr } } },
       ]);
       totalQuantity =
         totalUserQuantityResult.length > 0
@@ -151,6 +128,38 @@ class BinService {
               ],
             },
           },
+          verifyQuantity: {
+            $sum: {
+              $cond: [
+                { $and: ["$verify", { $eq: ["$rejected", false] }] },
+                quantityExpr,
+                0,
+              ],
+            },
+          },
+          pendingQuantity: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ["$verify", false] },
+                    { $eq: ["$rejected", false] },
+                  ],
+                },
+                quantityExpr,
+                0,
+              ],
+            },
+          },
+          rejectQuantity: {
+            $sum: {
+              $cond: [
+                { $and: [{ $eq: ["$verify", false] }, "$rejected"] },
+                quantityExpr,
+                0,
+              ],
+            },
+          },
         },
       },
     ]);
@@ -159,6 +168,9 @@ class BinService {
         verify: 0,
         pending: 0,
         reject: 0,
+        verifyQuantity: 0,
+        pendingQuantity: 0,
+        rejectQuantity: 0,
       }
     );
   }
@@ -189,28 +201,7 @@ class BinService {
       { new: true },
     ).populate(["user", "dumbster", "portaPotty"]);
 
-    const user = await User.findById(dustbin.user._id);
-
-    user.pendingCount = await Dustbin.countDocuments({
-      user: dustbin.user._id,
-      verify: false,
-      rejected: false,
-      status: "active",
-    });
-    user.verifyCount = await Dustbin.countDocuments({
-      user: dustbin.user._id,
-      verify: true,
-      rejected: false,
-      status: "active",
-    });
-    user.rejectCount = await Dustbin.countDocuments({
-      user: dustbin.user._id,
-      verify: false,
-      rejected: true,
-      status: "active",
-    });
-
-    await user.save();
+    await syncUserEquipmentCounts(dustbin.user._id);
 
     const dumpsterReason =
       String(reason || "").trim() ||
@@ -289,28 +280,7 @@ class BinService {
       { new: true },
     ).populate(["user", "dumbster", "portaPotty"]);
 
-    const user = await User.findById(dustbin.user._id);
-
-    user.pendingCount = await Dustbin.countDocuments({
-      user: dustbin.user._id,
-      verify: false,
-      rejected: false,
-      status: "active",
-    });
-    user.verifyCount = await Dustbin.countDocuments({
-      user: dustbin.user._id,
-      verify: true,
-      rejected: false,
-      status: "active",
-    });
-    user.rejectCount = await Dustbin.countDocuments({
-      user: dustbin.user._id,
-      verify: false,
-      rejected: true,
-      status: "active",
-    });
-
-    await user.save();
+    await syncUserEquipmentCounts(dustbin.user._id);
 
     await sendNotification({
       user: userId,
@@ -385,19 +355,15 @@ class BinService {
       if (user && binData.insurancefile && !user.insuranceFile) {
         user.insuranceFile = String(binData.insurancefile);
         user.isInsured = true;
+        await user.save();
       }
-      if (binData.portaPotty) {
-        user.PortaPottypendingCount = user.PortaPottypendingCount + 1;
-      } else {
-        user.pendingCount = user.pendingCount + 1;
-      }
-      await user.save();
+      const syncedUser = (await syncUserEquipmentCounts(user || userId)) || user;
       const isPortaPotty = binData.portaPotty ? true : false;
       const adminUser = await User.findOne({ role: "admin" }).lean();
-      if (adminUser) {
+      if (adminUser && syncedUser) {
         await sendNotification({
           to_id: adminUser._id,
-          user: user._id,
+          user: syncedUser._id,
           type: "dustbin",
           relatedEntities: {
             bin: bin._id,
@@ -409,11 +375,11 @@ class BinService {
           },
           priority: 1,
           title: `New ${isPortaPotty ? "Porta Potty" : "Bin"} Request`,
-          description: `${user.name} has created a new ${isPortaPotty ? "porta potty" : "bin"}`,
+          description: `${syncedUser.name} has created a new ${isPortaPotty ? "porta potty" : "bin"}`,
         });
         io.to(adminUser._id.toString()).emit("admin-noti", {
           bin,
-          user,
+          user: syncedUser,
         });
       }
       return bin;
@@ -429,6 +395,7 @@ class BinService {
       if (!bin) {
         throw new NotFoundError("Bin not found");
       }
+      await syncUserEquipmentCounts(bin.user);
       return bin;
     } catch (error) {
       console.log(error);
@@ -658,11 +625,17 @@ class BinService {
       const dumpsterQuery = this._buildDumpsterQuery(query);
       const portaPottyQuery = this._buildPortaPottyQuery(query);
 
+      const ownerIds = [
+        ...(userId ? [userId] : []),
+        ...bins.map((b) => b?.user?._id || b?.user).filter(Boolean),
+      ];
+
       const [
         dumpsterMetrics,
         portaPottyMetrics,
         dumpsterStates,
         portaPottyStates,
+        ownerCountsMap,
       ] = await Promise.all([
         this._aggregateAdminBinMetrics(dumpsterQuery, userId, {
           scopeUserQuantityByService: true,
@@ -672,7 +645,19 @@ class BinService {
         }),
         this._aggregateVerificationStats(dumpsterQuery),
         this._aggregateVerificationStats(portaPottyQuery),
+        getUsersEquipmentQuantityMap(ownerIds),
       ]);
+
+      bins.forEach((b) => {
+        if (b?.user && typeof b.user === "object" && b.user._id) {
+          const liveCounts = ownerCountsMap.get(String(b.user._id));
+          if (liveCounts) Object.assign(b.user, liveCounts);
+        }
+      });
+
+      const ownerCounts = userId
+        ? ownerCountsMap.get(String(userId)) || emptyEquipmentCounts()
+        : undefined;
 
       return {
         bins,
@@ -683,6 +668,7 @@ class BinService {
         totalPages,
         totalQuantity: primary.totalQuantity,
         totalbins: primary.totalbins,
+        ...(ownerCounts ? { ownerCounts } : {}),
         dumpsters: {
           ...dumpsterMetrics,
           ...dumpsterStates,
@@ -707,10 +693,7 @@ class BinService {
         user: userId,
       });
 
-      const user = await User.findById(userId);
-
-      user.verifyCount = user.verifyCount + 1;
-      await user.save();
+      await syncUserEquipmentCounts(userId);
       return bin;
     } catch (error) {
       console.log(error);
@@ -811,24 +794,7 @@ class BinService {
       if (!dustbin) {
         throw new NotFoundError("Bin not found");
       }
-      const user = await User.findById(dustbin.user);
-
-      if (this._isPortaPottyBin(dustbin)) {
-        // Porta potty listings track their own counters. The bin is now
-        // "deactive", so recomputing from the DB (which filters on
-        // status:"active") yields the correct verified/pending/rejected totals
-        // and avoids corrupting the dumpster counters.
-        await this._syncPortaPottyUserCounts(user);
-      } else {
-        if (dustbin.verify == true) {
-          user.verifyCount = user.verifyCount - 1;
-        } else if (dustbin.verify == false && dustbin.rejected == true) {
-          user.rejectCount = user.rejectCount - 1;
-        } else {
-          user.pendingCount = user.pendingCount - 1;
-        }
-        await user.save();
-      }
+      await syncUserEquipmentCounts(dustbin.user);
 
       const updatedDustbin = await Dustbin.findById(id).populate("user");
       return updatedDustbin;

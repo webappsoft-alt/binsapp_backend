@@ -290,11 +290,16 @@ class BinsProvidersService {
         dumpsterBins.length > 0 || Number(u.binsCount) > 0
       );
 
+      const activeVerifiedUnits = activeVerifiedDumpsterBins.reduce(
+        (sum, b) => sum + (Number(b?.quantity) > 0 ? Number(b.quantity) : 1),
+        0,
+      );
+
       const junkEligibility = evaluateJunkEligibility({
         user: u,
         junkProfile,
         treeProfile,
-        activeBinsCount: activeVerifiedDumpsterBins.length,
+        activeBinsCount: activeVerifiedUnits,
         binInsuranceFile,
       });
       const hasJunkInsurance = junkEligibility.hasInsuranceFile;
@@ -744,11 +749,15 @@ class BinsProvidersService {
       activeVerifiedDumpsterBins.find(
         (b) => typeof b.insurancefile === "string" && b.insurancefile.trim(),
       )?.insurancefile || null;
+    const activeVerifiedUnits = activeVerifiedDumpsterBins.reduce(
+      (sum, b) => sum + (Number(b?.quantity) > 0 ? Number(b.quantity) : 1),
+      0,
+    );
     const junkEligibility = evaluateJunkEligibility({
       user,
       junkProfile,
       treeProfile,
-      activeBinsCount: activeVerifiedDumpsterBins.length,
+      activeBinsCount: activeVerifiedUnits,
       binInsuranceFile,
     });
     const hasJunkInsurance = junkEligibility.hasInsuranceFile;
