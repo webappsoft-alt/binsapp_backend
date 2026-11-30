@@ -5,6 +5,7 @@ import {
   adminUpdateUser,
   adminSendEmail,
   getAllUsers,
+  getUserById,
   adminSendNotifications,
   getDashBoardUsersStats,
   getDashBoardUsersGraphData,
@@ -277,6 +278,7 @@ router.get("/search", async (req, res, next) => {
 });
 
 router.get("/users", getAllUsers);
+router.get("/users/:id", getUserById);
 
 /**
  * @swagger
@@ -2199,4 +2201,3 @@ router.get("/reports", authenticate, admin, getAdminReports);
 router.get("/calendar", authenticate, admin, getAdminCalendarOrders);
 
 export default router;
-

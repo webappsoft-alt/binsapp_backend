@@ -1,6 +1,7 @@
 import ProviderLead from "../../models/ProviderLead.js";
 import User from "../../models/User.js";
 import Order from "../../models/Order.js";
+import mongoose from "mongoose";
 import logger from "../../config/logger.js";
 import { sendSMS } from "../../utils/sendSMS.js";
 import providerLeadsService from "../provider_leads/service.js";
@@ -16,7 +17,7 @@ export async function getAdminProviderEstimates(req, res) {
     const limit = Math.max(1, Math.min(100, parseInt(req.query.limit) || 15));
     const skip = (page - 1) * limit;
 
-    const { status, serviceType, search, providerId, origin } = req.query;
+    const { status, serviceType, search, providerId, origin, customerId } = req.query;
 
     const filter = {};
     const and = [];
@@ -47,6 +48,21 @@ export async function getAdminProviderEstimates(req, res) {
 
     if (providerId) {
       filter.provider = providerId;
+    }
+
+    if (customerId) {
+      if (!mongoose.Types.ObjectId.isValid(customerId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Customer ID is invalid",
+        });
+      }
+      const customer = await User.findById(customerId).select("email").lean();
+      const customerConditions = [{ customer: new mongoose.Types.ObjectId(customerId) }];
+      if (customer?.email) {
+        customerConditions.push({ "customerInfo.email": customer.email });
+      }
+      and.push({ $or: customerConditions });
     }
 
     if (search && search.trim()) {

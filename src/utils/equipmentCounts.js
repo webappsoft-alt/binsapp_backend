@@ -2,6 +2,21 @@ import mongoose from "mongoose";
 import Dustbin from "../models/Dustbin.js";
 import User from "../models/User.js";
 
+export const PENDING_EQUIPMENT_MATCH = {
+  status: "active",
+  verify: false,
+  rejected: false,
+};
+
+export const getPendingEquipmentOwnerIds = () =>
+  Dustbin.distinct("user", PENDING_EQUIPMENT_MATCH);
+
+export const getPendingDumpsterOwnerIds = () =>
+  Dustbin.distinct("user", {
+    ...PENDING_EQUIPMENT_MATCH,
+    $or: [{ portaPotty: null }, { portaPotty: { $exists: false } }],
+  });
+
 /**
  * Mongo aggregation expression that treats missing/null/<=0 bin quantity as 1.
  */

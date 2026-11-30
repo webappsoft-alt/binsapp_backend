@@ -1,5 +1,9 @@
 import mongoose from "mongoose";
-import { BadRequestError } from "../../utils/apiError.js";
+import { BadRequestError, NotFoundError } from "../../utils/apiError.js";
+import {
+  getPendingDumpsterOwnerIds,
+  getPendingEquipmentOwnerIds,
+} from "../../utils/equipmentCounts.js";
 import adminService from "./service.js";
 export async function adminLogin(req, res, next) {
   try {
@@ -97,6 +101,7 @@ export async function getAllUsers(req, res, next) {
     const {
       type,
       bins,
+      pendingEquipment,
       search,
       page,
       limit,
@@ -138,7 +143,12 @@ export async function getAllUsers(req, res, next) {
     }
 
     if (bins == "pending") {
-      conditions.push({ pendingCount: { $gt: 0 } });
+      const ownerIds = await getPendingDumpsterOwnerIds();
+      conditions.push({ _id: { $in: ownerIds } });
+    }
+    if (pendingEquipment == "pending") {
+      const ownerIds = await getPendingEquipmentOwnerIds();
+      conditions.push({ _id: { $in: ownerIds } });
     }
     if (bins == "verify") {
       conditions.push({ verifyCount: { $gt: 0 } });
@@ -160,8 +170,17 @@ export async function getAllUsers(req, res, next) {
     if (status) {
       conditions.push({ status: status });
     } else {
+      const includeDeletedOwners =
+        bins === "pending" || pendingEquipment === "pending";
       conditions.push({
-        status: { $in: ["online", "offline", "deactivated"] },
+        status: {
+          $in: [
+            "online",
+            "offline",
+            "deactivated",
+            ...(includeDeletedOwners ? ["deleted"] : []),
+          ],
+        },
       });
     }
     if (isStripeConnected == "true" && type == "renter") {
@@ -261,6 +280,28 @@ export async function getAllUsers(req, res, next) {
       success: true,
       message: "Users fetched successfully",
       data: users,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function getUserById(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      throw new BadRequestError("User ID is invalid");
+    }
+
+    const user = await adminService.getUserById(id);
+    if (!user) {
+      throw new NotFoundError("User not found");
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "User fetched successfully",
+      data: { user },
     });
   } catch (error) {
     next(error);
@@ -821,4 +862,3 @@ export async function getAdminPaymentsLedgerController(req, res, next) {
     next(error);
   }
 }
-

@@ -1,7 +1,10 @@
 import mongoose from "mongoose";
 import Dustbin from "../../models/Dustbin.js";
 import User from "../../models/User.js";
-import { hydrateUsersEquipmentCounts } from "../../utils/equipmentCounts.js";
+import {
+  hydrateUsersEquipmentCounts,
+  PENDING_EQUIPMENT_MATCH,
+} from "../../utils/equipmentCounts.js";
 import { invalidateAuthUserCache } from "../../middlewares/auth.js";
 import Order from "../../models/Order.js";
 import logger from "../../config/logger.js";
@@ -130,6 +133,19 @@ class adminService {
       return { users: hydratedUsers, pagination };
     } catch (error) {
       logger.error("method getAllUsers in adminService failed", error);
+      throw error;
+    }
+  }
+  async getUserById(userId) {
+    try {
+      const user = await User.findById(userId).populate(["company", "junkRemoval", "treeRemoval"]);
+      if (!user) return null;
+
+      const [eligibleUser] = await hydrateOperatorsJunkEligibility([user]);
+      const [hydratedUser] = await hydrateUsersEquipmentCounts([eligibleUser]);
+      return hydratedUser;
+    } catch (error) {
+      logger.error("method getUserById in adminService failed", error);
       throw error;
     }
   }
@@ -497,17 +513,13 @@ class adminService {
         ),
         type === "renter" || type === "all"
           ? Dustbin.countDocuments({
-              verify: false,
-              rejected: false,
-              status: "active",
+              ...PENDING_EQUIPMENT_MATCH,
               $or: [{ portaPotty: null }, { portaPotty: { $exists: false } }],
             })
           : Promise.resolve(0),
         type === "renter" || type === "all"
           ? Dustbin.countDocuments({
-              verify: false,
-              rejected: false,
-              status: "active",
+              ...PENDING_EQUIPMENT_MATCH,
               portaPotty: { $ne: null },
             })
           : Promise.resolve(0),

@@ -622,8 +622,13 @@ class BinService {
       });
       const totalPages = Math.ceil(primary.totalbins / limit);
 
-      const dumpsterQuery = this._buildDumpsterQuery(query);
-      const portaPottyQuery = this._buildPortaPottyQuery(query);
+      // Keep status tabs and page totals independent of the currently selected
+      // verification filter. The listing still uses `query` above.
+      const statsQuery = { ...query };
+      delete statsQuery.verify;
+      delete statsQuery.rejected;
+      const dumpsterQuery = this._buildDumpsterQuery(statsQuery);
+      const portaPottyQuery = this._buildPortaPottyQuery(statsQuery);
 
       const ownerIds = [
         ...(userId ? [userId] : []),
