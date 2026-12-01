@@ -4,6 +4,11 @@ import { createSwapRequest } from "../company/commercialService.js";
 import { resolveExchangeTurnaroundWindow } from "../../utils/exchangeTurnaroundWindow.js";
 import { triggerScheduledContractInvoice } from "../../utils/builderOfferBilling.js";
 import logger from "../../config/logger.js";
+import RecurringRotationResponse from "../../models/RecurringRotationResponse.js";
+import {
+  flagRotationNeedsAttention,
+  getNextRotation,
+} from "./recurringRotationService.js";
 
 /**
  * Automatic empty & redeliver for commercial dumpster orders
@@ -24,8 +29,10 @@ export async function runAutomaticExchangeScan() {
     ],
   })
     .select(
-      "_id user commercialSize metadata swapRequest builderOffer loadSequenceNumber estimatedLoads",
+      "_id user to_id company status service_type commercialSize metadata swapRequest builderOffer loadSequenceNumber estimatedLoads",
     )
+    .populate("to_id", "_id fcmtoken")
+    .populate("user", "_id fcmtoken")
     .limit(50)
     .lean();
 
@@ -38,24 +45,47 @@ export async function runAutomaticExchangeScan() {
       const meta = order.metadata || {};
       const currentLoad =
         Number(order.loadSequenceNumber || meta.loadSequenceNumber) || 1;
-      let maxLoads =
-        Number(order.estimatedLoads || meta.estimatedLoads) || null;
-
       let offer = null;
       if (order.builderOffer) {
         offer = await BuilderOffer.findById(order.builderOffer).select(
           "estimatedLoads loadsCompleted rotationsPaused rotationsPausedReason",
         );
-        if (offer) {
-          if (offer.rotationsPaused) {
-            skipped += 1;
-            continue;
-          }
-          if (!maxLoads && offer.estimatedLoads) {
-            maxLoads = Number(offer.estimatedLoads);
-          }
+        if (offer?.rotationsPaused) {
+          skipped += 1;
+          continue;
         }
       }
+
+      const rotation = getNextRotation({ ...order, builderOffer: offer });
+      if (!rotation) {
+        skipped += 1;
+        continue;
+      }
+      const rotationResponse = await RecurringRotationResponse.findOne({
+        order: order._id,
+        loadNumber: rotation.loadNumber,
+      });
+      if (rotationResponse?.status !== "accepted") {
+        await flagRotationNeedsAttention(
+          order,
+          rotation,
+          rotationResponse?.status === "rejected" ? "rejected" : "did not respond",
+        );
+        skipped += 1;
+        continue;
+      }
+
+      const configuredLoadLimit = Number(
+        meta.estimatedLoads ||
+          offer?.estimatedLoads ||
+          (Number(order.estimatedLoads) > currentLoad
+            ? order.estimatedLoads
+            : 0),
+      );
+      const maxLoads =
+        Number.isFinite(configuredLoadLimit) && configuredLoadLimit > 0
+          ? configuredLoadLimit
+          : null;
 
       if (maxLoads && currentLoad >= maxLoads) {
         skipped += 1;
@@ -130,6 +160,11 @@ export async function runAutomaticExchangeScan() {
           },
         );
       }
+
+      await RecurringRotationResponse.updateOne(
+        { _id: rotationResponse._id, status: "accepted" },
+        { $set: { status: "completed" } },
+      );
 
       if (offer?._id) {
         offer.loadsCompleted = Math.max(

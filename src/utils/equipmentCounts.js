@@ -8,8 +8,13 @@ export const PENDING_EQUIPMENT_MATCH = {
   rejected: false,
 };
 
-export const getPendingEquipmentOwnerIds = () =>
-  Dustbin.distinct("user", PENDING_EQUIPMENT_MATCH);
+export const getPendingEquipmentOwnerIds = async () => {
+  const pendingOwnerIds = await Dustbin.distinct("user", PENDING_EQUIPMENT_MATCH);
+  return User.distinct("_id", {
+    _id: { $in: pendingOwnerIds },
+    status: { $ne: "deleted" },
+  });
+};
 
 export const getPendingDumpsterOwnerIds = () =>
   Dustbin.distinct("user", {

@@ -60,6 +60,9 @@ export const getAllCompanies = async (req, res, next) => {
       query.$or = [
         { companyName: { $regex: safeSearch, $options: "i" } },
         { legalBusinessName: { $regex: safeSearch, $options: "i" } },
+        { "primaryContact.name": { $regex: safeSearch, $options: "i" } },
+        { contactPerson: { $regex: safeSearch, $options: "i" } },
+        { contactName: { $regex: safeSearch, $options: "i" } },
         { email: { $regex: safeSearch, $options: "i" } },
         { phone: { $regex: safeSearch, $options: "i" } },
       ];
@@ -328,6 +331,5 @@ export const batchCommercialRotationAction = async (req, res, next) => {
     next(error);
   }
 };
-
 
 

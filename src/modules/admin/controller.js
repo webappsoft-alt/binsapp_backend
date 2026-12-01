@@ -4,6 +4,7 @@ import {
   getPendingDumpsterOwnerIds,
   getPendingEquipmentOwnerIds,
 } from "../../utils/equipmentCounts.js";
+import Company from "../../models/Company.js";
 import adminService from "./service.js";
 export async function adminLogin(req, res, next) {
   try {
@@ -170,8 +171,7 @@ export async function getAllUsers(req, res, next) {
     if (status) {
       conditions.push({ status: status });
     } else {
-      const includeDeletedOwners =
-        bins === "pending" || pendingEquipment === "pending";
+      const includeDeletedOwners = bins === "pending";
       conditions.push({
         status: {
           $in: [
@@ -246,6 +246,16 @@ export async function getAllUsers(req, res, next) {
       const digits = searchText.replace(/\D/g, "").replace(/^0+/, "");
       const phoneRx = digits.length >= 6 ? new RegExp(digits.split("").join("[\\s\\-().]*")) : null;
       const isObjectId = /^[a-fA-F0-9]{24}$/.test(searchText);
+      const companyUserIds =
+        type === "rentee"
+          ? await Company.distinct("user", {
+            $or: [
+              { companyName: rx },
+              { legalBusinessName: rx },
+              { dba: rx },
+            ],
+          })
+          : [];
       conditions.push({
         $or: [
           ...(isObjectId ? [{ _id: new mongoose.Types.ObjectId(searchText) }] : []),
@@ -254,6 +264,7 @@ export async function getAllUsers(req, res, next) {
           { email: rx },
           { phone: rx },
           ...(phoneRx ? [{ phone: phoneRx }] : []),
+          ...(companyUserIds.length ? [{ _id: { $in: companyUserIds } }] : []),
         ],
       });
     }

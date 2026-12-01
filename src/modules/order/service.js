@@ -50,6 +50,182 @@ import ProviderCustomer from "../../models/ProviderCustomer.js";
 import { sendSMS } from "../../utils/sendSMS.js";
 import { normalizePhone, phoneLookupVariants } from "../../utils/phone.js";
 import { sendAdminEmailToUser } from "../../utils/emailservice.js";
+import RecurringRotationResponse from "../../models/RecurringRotationResponse.js";
+
+const projectRecurringRotations = async (orders, rangeStart, rangeEnd, now) => {
+  const responseRecords = orders.length
+    ? await RecurringRotationResponse.find({
+        order: { $in: orders.map((order) => order._id) },
+      }).lean()
+    : [];
+  const responseByKey = new Map(
+    responseRecords.map((record) => [
+      `${String(record.order)}:${record.loadNumber}`,
+      record,
+    ]),
+  );
+  const dayMs = 24 * 60 * 60 * 1000;
+  const latestByContract = new Map();
+
+  for (const order of orders) {
+    const meta = order.metadata || {};
+    const offer = order.builderOffer || {};
+    const cadenceDays = Number(meta.exchangeEveryDays || offer.exchangeEveryDays);
+    const nextExchangeAt = meta.nextExchangeAt ? new Date(meta.nextExchangeAt) : null;
+    if (
+      order.status !== "accepted" ||
+      (meta.exchangeMode || offer.exchangeMode) !== "automatic" ||
+      offer.rotationsPaused ||
+      !Number.isFinite(cadenceDays) ||
+      cadenceDays < 1 ||
+      !nextExchangeAt ||
+      Number.isNaN(nextExchangeAt.getTime())
+    ) {
+      continue;
+    }
+
+    const sequence = Math.max(1, Number(order.loadSequenceNumber || meta.loadSequenceNumber) || 1);
+    const configuredLoadCap = Number(
+      meta.estimatedLoads ||
+        offer.estimatedLoads ||
+        (Number(order.estimatedLoads) > sequence ? order.estimatedLoads : 0),
+    );
+    const maxLoads =
+      Number.isFinite(configuredLoadCap) && configuredLoadCap > 0
+        ? configuredLoadCap
+        : null;
+    if (maxLoads && sequence >= maxLoads) continue;
+
+    const size = order.commercialSize || order.dumbster?.size || "";
+    const contractKey = `${String(offer._id || meta.builderOfferId || order._id)}:${String(order.jobSite?._id || order.jobSite || "site")}:${size}`;
+    const previous = latestByContract.get(contractKey);
+    if (!previous || sequence > previous.sequence) {
+      latestByContract.set(contractKey, {
+        order,
+        offer,
+        meta,
+        sequence,
+        maxLoads,
+        cadenceDays,
+        nextExchangeAt,
+        size,
+      });
+    }
+  }
+
+  const events = [];
+  for (const item of latestByContract.values()) {
+    const { order, offer, meta, sequence, maxLoads, cadenceDays, nextExchangeAt, size } = item;
+    const cadenceMs = cadenceDays * dayMs;
+    const currentRotationResponse = responseByKey.get(
+      `${String(order._id)}:${sequence + 1}`,
+    );
+    const hasUnresolvedCurrentRotation =
+      currentRotationResponse &&
+      currentRotationResponse.status !== "completed";
+    const firstOccurrence = hasUnresolvedCurrentRotation
+      ? 0
+      : Math.max(
+          0,
+          Math.ceil(
+            (rangeStart.getTime() - nextExchangeAt.getTime()) / cadenceMs,
+          ),
+        );
+    const lastOccurrence = Math.floor(
+      (rangeEnd.getTime() - nextExchangeAt.getTime()) / cadenceMs,
+    );
+    const firstLoadNumber = sequence + 1 + firstOccurrence;
+    const lastLoadNumber = Math.min(
+      sequence + 1 + lastOccurrence,
+      maxLoads || Number.POSITIVE_INFINITY,
+    );
+    for (let loadNumber = firstLoadNumber; loadNumber <= lastLoadNumber; loadNumber += 1) {
+      const date = new Date(
+        nextExchangeAt.getTime() +
+          (loadNumber - sequence - 1) * cadenceMs,
+      );
+
+      const dateIso = date.toISOString();
+      const rotationResponse =
+        responseByKey.get(`${String(order._id)}:${loadNumber}`) || null;
+      const companyName = order.company?.companyName || "";
+      const customerName =
+        order.user?.name ||
+        order.user?.comp_name ||
+        companyName ||
+        "Customer";
+      const assetTitle = size ? `${size} Yard Dumpster` : "Recurring Dumpster Swap";
+      events.push({
+        id: `projected-${String(order._id)}-load-${loadNumber}`,
+        orderId: order._id,
+        orderNumber: order.orderNumber || String(order._id).slice(-6).toUpperCase(),
+        title: `Auto-Swap #${loadNumber}/${maxLoads || "ongoing"} — ${assetTitle} (${customerName})`,
+        assetTitle: `Projected Swap #${loadNumber}${maxLoads ? ` of ${maxLoads}` : ""}`,
+        service_type: "Dumpster",
+        status: "scheduled_rotation",
+        isProjectedRotation: true,
+        loadSequenceNumber: loadNumber,
+        rotationResponseStatus:
+          loadNumber === sequence + 1
+            ? rotationResponse?.status || "pending"
+            : "future",
+        rotationRespondedAt: rotationResponse?.respondedAt || null,
+        canRespond:
+          loadNumber === sequence + 1 &&
+          rotationResponse?.status !== "completed",
+        estimatedLoads: maxLoads,
+        startDate: dateIso,
+        endDate: dateIso,
+        validDate: dateIso,
+        numDays: cadenceDays,
+        isMultiDay: false,
+        isOverdue: false,
+        daysRemaining: Math.ceil((date - now) / dayMs),
+        readyToPickup: false,
+        amount: 0,
+        price: 0,
+        address: order.address || "",
+        location: order.location,
+        customer: {
+          id: order.user?._id,
+          name: customerName,
+          phone: order.user?.phone || "",
+          email: order.user?.email || "",
+          avatar: order.user?.avatar || "",
+          profilePicture: order.user?.profilePicture || "",
+        },
+        company: {
+          id: order.company?._id || order.company || null,
+          name: companyName || "Commercial company",
+        },
+        driver: order.assignOrder?.subUserDetail
+          ? {
+              id: order.assignOrder.subUserDetail._id,
+              name: order.assignOrder.subUserDetail.name,
+              phone: order.assignOrder.subUserDetail.phone,
+              avatar: order.assignOrder.subUserDetail.avatar,
+              status: order.assignOrder.status,
+              assignmentType: order.assignOrder.assignmentType,
+            }
+          : null,
+        assignOrderId: order.assignOrder?._id || null,
+        provider: {
+          id: order.to_id?._id || order.to_id || null,
+          name: order.to_id?.comp_name || order.to_id?.name || "Provider",
+          comp_name: order.to_id?.comp_name || "",
+        },
+        builderOffer: {
+          id: offer._id || meta.builderOfferId || null,
+          title: offer.title || meta.offerTitle || "",
+          exchangeEveryDays: cadenceDays,
+          estimatedLoads: maxLoads,
+        },
+        rawOrder: order,
+      });
+    }
+  }
+  return events;
+};
 
 class OrderService {
   async fetchrequestOrder(
@@ -1424,6 +1600,14 @@ class OrderService {
   }) {
     try {
       const query = { to_id: userId };
+      const now = new Date();
+      const rangeStart = startDate
+        ? new Date(startDate)
+        : new Date(now.getFullYear(), now.getMonth(), 1);
+      const rangeEnd = endDate
+        ? new Date(endDate)
+        : new Date(rangeStart.getTime() + 60 * 24 * 60 * 60 * 1000);
+      rangeEnd.setHours(23, 59, 59, 999);
 
       // Status filtering:
       if (status && status !== "all") {
@@ -1512,7 +1696,50 @@ class OrderService {
         PRICING_ROLES.OWNER,
       );
 
-      const now = new Date();
+      const recurringOrders =
+        (!status || status === "all" || status === "accepted") &&
+        (!service_type ||
+          service_type === "all" ||
+          ["dumpster", "dumbster"].includes(service_type.toLowerCase()))
+          ? await Order.find({
+              to_id: userId,
+              status: "accepted",
+              company: { $ne: null },
+              service_type: { $in: ["Dumbster", "Dumpster"] },
+              "metadata.exchangeMode": "automatic",
+              "metadata.nextExchangeAt": {
+                $lte: rangeEnd,
+              },
+            })
+              .populate([
+                { path: "user", select: "name comp_name email phone avatar profilePicture" },
+                { path: "to_id", select: "name comp_name" },
+                { path: "company", select: "companyName" },
+                { path: "jobSite", select: "siteName" },
+                "dumbster",
+                {
+                  path: "builderOffer",
+                  select: "title exchangeMode exchangeEveryDays estimatedLoads rotationsPaused",
+                },
+                {
+                  path: "assignOrder",
+                  populate: {
+                    path: "subUserDetail",
+                    select: "name phone avatar status",
+                  },
+                },
+              ])
+              .lean()
+          : [];
+      const recurringOrdersForDriver =
+        driverId && driverId !== "all"
+          ? recurringOrders.filter((order) => {
+              const assignedDriverId =
+                order.assignOrder?.subUserDetail?._id?.toString() ||
+                order.assignOrder?.subUserDetail?.toString();
+              return assignedDriverId === driverId.toString();
+            })
+          : recurringOrders;
 
       const calendarEvents = pricedOrders.map((order) => {
         const sDate = order.start_date || order.createdAt;
@@ -1596,6 +1823,10 @@ class OrderService {
             email: order.user?.email || "",
             avatar: order.user?.avatar || "",
           },
+          company: {
+            id: order.company?._id || order.company || null,
+            name: order.company?.companyName || "",
+          },
           driver: order.assignOrder?.subUserDetail
             ? {
               id: order.assignOrder.subUserDetail._id,
@@ -1635,85 +1866,12 @@ class OrderService {
         };
       });
 
-      // Project future automatic recurring rotations onto provider calendar
-      // strictly capped at contract estimatedLoads and suspended if rotationsPaused.
-      const DAY_MS = 24 * 60 * 60 * 1000;
-      const rangeStart = startDate ? new Date(startDate) : new Date(now.getFullYear(), now.getMonth(), 1);
-      const rangeEnd = endDate ? new Date(endDate) : new Date(rangeStart.getTime() + 60 * DAY_MS);
-      rangeEnd.setHours(23, 59, 59, 999);
-
-      const latestByContractKey = new Map();
-      for (const order of pricedOrders) {
-        const bo = order.builderOffer;
-        if (
-          !bo ||
-          bo.exchangeMode !== "automatic" ||
-          bo.rotationsPaused ||
-          Number(bo.exchangeEveryDays) < 1 ||
-          String(order.status || "").toLowerCase() !== "accepted"
-        ) {
-          continue;
-        }
-        const contractKey = `${String(bo._id)}:${String(order.jobSite?._id || order.jobSite || "site")}:${String(order.commercialSize || order.dumbster?.size || "")}`;
-        const seq = Math.max(1, Number(order.loadSequenceNumber) || 1);
-        const prev = latestByContractKey.get(contractKey);
-        if (!prev || seq > prev.seq) {
-          latestByContractKey.set(contractKey, { order, seq, bo });
-        }
-      }
-
-      const projectedRotationEvents = [];
-      for (const { order, seq, bo } of latestByContractKey.values()) {
-        const capLoads = Math.max(1, Number(bo.estimatedLoads) || 1);
-        if (seq >= capLoads) continue;
-        const cadenceDays = Math.max(1, Number(bo.exchangeEveryDays) || 3);
-        const anchorStart = new Date(order.start_date || order.createdAt || now);
-        for (let k = seq + 1; k <= capLoads; k++) {
-          const offsetDays = (k - seq) * cadenceDays;
-          const rotDate = new Date(anchorStart.getTime() + offsetDays * DAY_MS);
-          if (rotDate < rangeStart || rotDate > rangeEnd) continue;
-          const rotIso = rotDate.toISOString();
-          const sizeTxt = order.dumbster?.size || order.commercialSize;
-          const assetTitle = sizeTxt ? `${sizeTxt} Yard Dumpster` : "Recurring Swap";
-          projectedRotationEvents.push({
-            id: `projected-${String(order._id)}-load-${k}`,
-            orderId: order._id,
-            title: `Auto-Swap #${k}/${capLoads} — ${assetTitle} (${order.user?.name || "Commercial"})`,
-            assetTitle: `Projected Swap #${k} of ${capLoads}`,
-            service_type: order.service_type === "Dumbster" ? "Dumpster" : order.service_type || "Dumpster",
-            status: "scheduled_rotation",
-            isProjectedRotation: true,
-            loadSequenceNumber: k,
-            estimatedLoads: capLoads,
-            startDate: rotIso,
-            endDate: rotIso,
-            validDate: rotIso,
-            numDays: cadenceDays,
-            isMultiDay: false,
-            isOverdue: false,
-            daysRemaining: Math.ceil((rotDate - now) / DAY_MS),
-            readyToPickup: false,
-            amount: 0,
-            price: 0,
-            address: order.address || "",
-            location: order.location,
-            customer: {
-              id: order.user?._id,
-              name: order.user?.name || "Customer",
-              phone: order.user?.phone || "",
-              email: order.user?.email || "",
-              avatar: order.user?.avatar || "",
-            },
-            driver: null,
-            builderOffer: {
-              id: bo._id,
-              title: bo.title,
-              exchangeEveryDays: cadenceDays,
-              estimatedLoads: capLoads,
-            },
-          });
-        }
-      }
+      const projectedRotationEvents = await projectRecurringRotations(
+        recurringOrdersForDriver,
+        rangeStart,
+        rangeEnd,
+        now,
+      );
 
       const allEvents = [...calendarEvents, ...projectedRotationEvents];
 
@@ -1852,6 +2010,59 @@ class OrderService {
       );
 
       const now = new Date();
+      const rangeStart = startDate
+        ? new Date(startDate)
+        : new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const rangeEnd = endDate
+        ? new Date(endDate)
+        : new Date(now.getFullYear(), now.getMonth() + 2, 0);
+      rangeEnd.setHours(23, 59, 59, 999);
+
+      const recurringOrders =
+        (!status || status === "all" || status === "accepted") &&
+        (!service_type ||
+          service_type === "all" ||
+          ["dumpster", "dumbster"].includes(service_type.toLowerCase()))
+          ? await Order.find({
+              ...(providerId && providerId !== "all" ? { to_id: providerId } : {}),
+              ...(customerId && customerId !== "all" ? { user: customerId } : {}),
+              status: "accepted",
+              company: { $ne: null },
+              service_type: { $in: ["Dumbster", "Dumpster"] },
+              "metadata.exchangeMode": "automatic",
+              "metadata.nextExchangeAt": {
+                $lte: rangeEnd,
+              },
+            })
+              .populate([
+                { path: "user", select: "name comp_name email phone avatar profilePicture" },
+                { path: "to_id", select: "name comp_name email phone avatar profilePicture" },
+                { path: "company", select: "companyName" },
+                { path: "jobSite", select: "siteName" },
+                "dumbster",
+                {
+                  path: "builderOffer",
+                  select: "title exchangeMode exchangeEveryDays estimatedLoads rotationsPaused",
+                },
+                {
+                  path: "assignOrder",
+                  populate: {
+                    path: "subUserDetail",
+                    select: "name phone avatar profilePicture status",
+                  },
+                },
+              ])
+              .lean()
+          : [];
+      const recurringOrdersForDriver =
+        driverId && driverId !== "all"
+          ? recurringOrders.filter((order) => {
+              const assignedDriverId =
+                order.assignOrder?.subUserDetail?._id?.toString() ||
+                order.assignOrder?.subUserDetail?.toString();
+              return assignedDriverId === driverId.toString();
+            })
+          : recurringOrders;
 
       const calendarEvents = pricedOrders.map((order) => {
         const sDate = order.start_date || order.createdAt;
@@ -1937,6 +2148,10 @@ class OrderService {
             avatar: order.user?.avatar || "",
             profilePicture: order.user?.profilePicture || "",
           },
+          company: {
+            id: order.company?._id || order.company || null,
+            name: order.company?.companyName || "",
+          },
           provider: {
             id: order.to_id?._id,
             name: order.to_id?.comp_name || order.to_id?.name || "Provider",
@@ -1967,10 +2182,28 @@ class OrderService {
             category: order.category,
             subCategory: order.subCategory,
           },
+          builderOffer: order.builderOffer
+            ? {
+                id: order.builderOffer._id,
+                title: order.builderOffer.title,
+                exchangeMode: order.builderOffer.exchangeMode,
+                exchangeEveryDays: order.builderOffer.exchangeEveryDays,
+                estimatedLoads: order.builderOffer.estimatedLoads,
+                rotationsPaused: Boolean(order.builderOffer.rotationsPaused),
+              }
+            : null,
           createdAt: order.createdAt,
           rawOrder: order,
         };
       });
+
+      const projectedRotationEvents = await projectRecurringRotations(
+        recurringOrdersForDriver,
+        rangeStart,
+        rangeEnd,
+        now,
+      );
+      const allEvents = [...calendarEvents, ...projectedRotationEvents];
 
       const totalOrders = calendarEvents.length;
       const activeRentals = calendarEvents.filter(
@@ -2001,7 +2234,7 @@ class OrderService {
       );
 
       return {
-        events: calendarEvents,
+        events: allEvents,
         summary: {
           totalOrders,
           activeRentals,
@@ -2011,6 +2244,7 @@ class OrderService {
           dropoffsToday,
           pickupsToday,
           totalRevenue,
+          projectedRotations: projectedRotationEvents.length,
         },
       };
     } catch (error) {
@@ -4025,4 +4259,3 @@ class OrderService {
 }
 
 export default OrderService;
-

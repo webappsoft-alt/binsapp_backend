@@ -14,6 +14,7 @@ import { recomputeAllOperatorGrowth } from "./growthEngine.js";
 import { initSalesAgentJobs } from "../modules/sales_agent/jobs/index.js";
 import { runAutomaticExchangeScan } from "../modules/builderOffer/autoExchangeJob.js";
 import { runScheduledFinalPickupScan } from "../modules/builderOffer/autoFinalPickupJob.js";
+import { runRecurringRotationReminderScan } from "../modules/builderOffer/recurringRotationService.js";
 
 async function resolveCommercialPerDiemRate(order) {
   if (order.perDiemRateSnapshot != null && Number(order.perDiemRateSnapshot) > 0) {
@@ -289,6 +290,17 @@ export const cronjobs = () => {
 
   scheduleRentalExpiryReminders();
   scheduleBuilderReminders();
+
+  cron.schedule("* * * * *", async () => {
+    try {
+      const result = await runRecurringRotationReminderScan();
+      if (result.reminders || result.attention) {
+        logger.info("recurring_rotation.reminder_scan", result);
+      }
+    } catch (error) {
+      logger.error("recurring_rotation.reminder_scan_failed", error);
+    }
+  });
 
   // Commercial automatic empty & redeliver (hourly)
   cron.schedule("20 * * * *", async () => {

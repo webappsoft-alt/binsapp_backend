@@ -10,7 +10,26 @@ import mongoose from "mongoose";
 import logger from "../../config/logger.js";
 import { RENTER_STATUS_GROUPS } from "./renterStatusGroups.js";
 import { searchProviderRecords, providerDispatchStats, dispatchLaneQuery, dispatchFilterConditions } from "./providerSearch.js";
+import { respondToRecurringRotation } from "../builderOffer/recurringRotationService.js";
 const orderService = new OrderService();
+
+export const respondToRecurringRotationController = async (req, res, next) => {
+  try {
+    const data = await respondToRecurringRotation({
+      orderId: req.params.id,
+      loadNumber: req.body?.loadNumber,
+      providerId: req.user._id,
+      status: req.body?.status,
+    });
+    res.status(200).json({
+      success: true,
+      message: `Recurring rotation ${data.status}.`,
+      data,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 export const fetchrequestOrder = async (req, res, next) => {
   try {

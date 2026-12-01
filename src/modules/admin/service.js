@@ -449,6 +449,8 @@ class adminService {
         });
       }
 
+      const pendingOwnerConditions = [...baseConditions];
+
       if (startDate && endDate) {
         baseConditions.push({
           createdAt: {
@@ -462,6 +464,19 @@ class adminService {
         const combined = [...baseConditions, ...extraConditions];
         return combined.length > 1 ? { $and: combined } : combined[0] || {};
       };
+
+      const pendingOwnerQueryConditions = [
+        ...pendingOwnerConditions,
+        { status: { $ne: "deleted" } },
+      ];
+      const pendingOwnerQuery =
+        pendingOwnerQueryConditions.length > 1
+          ? { $and: pendingOwnerQueryConditions }
+          : pendingOwnerQueryConditions[0];
+      const pendingOwnerIds =
+        type === "renter" || type === "all"
+          ? await User.distinct("_id", pendingOwnerQuery)
+          : [];
 
       const [
         all,
@@ -514,12 +529,14 @@ class adminService {
         type === "renter" || type === "all"
           ? Dustbin.countDocuments({
               ...PENDING_EQUIPMENT_MATCH,
+              user: { $in: pendingOwnerIds },
               $or: [{ portaPotty: null }, { portaPotty: { $exists: false } }],
             })
           : Promise.resolve(0),
         type === "renter" || type === "all"
           ? Dustbin.countDocuments({
               ...PENDING_EQUIPMENT_MATCH,
+              user: { $in: pendingOwnerIds },
               portaPotty: { $ne: null },
             })
           : Promise.resolve(0),
@@ -838,19 +855,34 @@ class adminService {
     const label = displayName || modelName;
     const labelLower = label.toLowerCase();
 
+    const userUpdate = {};
     if (syncUserStatusField && status) {
-      await User.findByIdAndUpdate(userId, { [syncUserStatusField]: status });
+      userUpdate[syncUserStatusField] = status;
     }
-
     if (status === "approved" && accessTypesOnApprove) {
-      await User.findByIdAndUpdate(userId, {
-        access_types: accessTypesOnApprove,
-        company: record._id,
-      });
+      userUpdate.access_types = accessTypesOnApprove;
+      userUpdate.company = record._id;
     }
 
+    if (Object.keys(userUpdate).length) {
+      await User.findByIdAndUpdate(userId, userUpdate);
+      invalidateAuthUserCache(String(userId));
+    }
+
+    if (notificationType === "company" && status && io) {
+      try {
+        io.to(`user_${userId.toString()}`).emit("company-status-update", {
+          companyId: record._id.toString(),
+          status,
+        });
+      } catch (emitErr) {
+        logger.error("Failed to emit commercial company status update", emitErr);
+      }
+    }
+
+    let notificationPayload;
     if (status === "rejected") {
-      await sendNotification({
+      notificationPayload = {
         user: userId,
         to_id: userId,
         type: notificationType,
@@ -860,9 +892,9 @@ class adminService {
         fcmtoken,
         customEmailTemplate: true,
         html: serviceRejectedTemplate(name, reason, label),
-      });
+      };
     } else if (status === "approved") {
-      await sendNotification({
+      notificationPayload = {
         user: userId,
         to_id: userId,
         type: notificationType,
@@ -872,6 +904,17 @@ class adminService {
         fcmtoken,
         customEmailTemplate: true,
         html: serviceApprovedTemplate(name, label),
+      };
+    }
+
+    if (notificationPayload) {
+      setImmediate(() => {
+        void sendNotification(notificationPayload).catch((error) => {
+          logger.error(
+            `Failed to send ${labelLower} application ${status} notification`,
+            error,
+          );
+        });
       });
     }
 

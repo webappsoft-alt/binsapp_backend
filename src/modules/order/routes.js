@@ -42,6 +42,7 @@ import {
   sendReviewRequestController,
   sendTransactionInvoiceController,
   getAdminOrderById,
+  respondToRecurringRotationController,
 } from "./controller.js";
 import { authenticate, admin } from "../../middlewares/auth.js";
 import { validate } from "../../middlewares/validate.js";
@@ -255,6 +256,43 @@ router.get("/renter", fetchRenterOrder);
  *         description: Calendar orders fetched successfully
  */
 router.get("/renter/calendar", getRenterCalendarOrders);
+/**
+ * @swagger
+ * /api/order/renter/{id}/recurring-rotation:
+ *   put:
+ *     summary: Confirm or reject the next automatic recurring rotation
+ *     tags: [Renter Order]
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [loadNumber, status]
+ *             properties:
+ *               loadNumber:
+ *                 type: integer
+ *               status:
+ *                 type: string
+ *                 enum: [accepted, rejected]
+ *     responses:
+ *       200:
+ *         description: Provider response saved
+ *       404:
+ *         description: Recurring order not found or not assigned to this provider
+ */
+router.put(
+  "/renter/:id/recurring-rotation",
+  respondToRecurringRotationController,
+);
 router.get("/renter/reports-analytics", getRenterReportsAnalytics);
 router.post("/renter/customers-directory/check", authenticate, checkRenterCustomerExistsController);
 router.post("/renter/customers-directory/create", authenticate, createRenterCustomerController);

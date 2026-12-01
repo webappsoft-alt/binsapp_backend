@@ -63,6 +63,7 @@ export async function collectSidebarCounts(authHeader, adminId) {
     support,
     reviews,
     manual,
+    owners,
   ] = await Promise.all([
     getJson(`/bin/admin/check-bin`, authHeader),
     adminId ? getJson(`/conversations/${adminId}?page=1&limit=1`, authHeader) : null,
@@ -82,6 +83,7 @@ export async function collectSidebarCounts(authHeader, adminId) {
     getJson(`/support/?page=1&limit=1`, authHeader),
     getJson(`/public-reviews?page=1&limit=1`, authHeader),
     getJson(`/admin/admin-manual-review-requests?page=1&limit=1`, authHeader),
+    getJson(`/admin/get-dashboard-users-stats?type=renter`, authHeader),
   ]);
 
   const leadPayload = leads?.data ?? leads;
@@ -160,6 +162,9 @@ export async function collectSidebarCounts(authHeader, adminId) {
     },
     reviews: { total: pageTotal(reviews) },
     manualReviews: { tree: manualPending("tree"), junk: manualPending("junk") },
+    owners: {
+      pendingEquipment: num(owners?.data?.pendingEquipment ?? owners?.data?.pendingBins),
+    },
     generatedAt: new Date().toISOString(),
   };
 }
