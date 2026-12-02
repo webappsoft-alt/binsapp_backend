@@ -6,10 +6,13 @@ import {
   getSupport,
   getSupportById,
   getMySupportTickets,
+  getSecurityReport,
+  createSecurityReport,
 } from "./controller.js";
+import rateLimit from "express-rate-limit";
 import { optionalAuthenticate, authenticate, admin } from "../../middlewares/auth.js";
 import { validate } from "../../middlewares/validate.js";
-import { createSupportSchema } from "./validation.js";
+import { createSupportSchema, securityReportSchema } from "./validation.js";
 const router = express.Router();
 /**
  * @swagger
@@ -59,6 +62,12 @@ const router = express.Router();
  */
 
 router.post("/", optionalAuthenticate, validate(createSupportSchema), createSupport);
+
+// "Not you? Secure my account" from a login alert. Public on purpose: the owner may be
+// locked out. The signed ref only lets them report that one sign-in.
+const securityReportLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false });
+router.get("/security-report/:ref", securityReportLimiter, getSecurityReport);
+router.post("/security-report", securityReportLimiter, validate(securityReportSchema), createSecurityReport);
 
 // Current user's own tickets ("My Tickets" in the provider / customer portal).
 router.get("/tickets", authenticate, getMySupportTickets);

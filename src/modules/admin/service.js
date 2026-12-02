@@ -16,6 +16,25 @@ import {
 } from "../../utils/apiError.js";
 import bcrypt from "bcrypt";
 import AdminManualReviewRequests from "../../models/AdminManualReviewRequests.js";
+import {
+  assertLoginNotLocked,
+  recordFailedLogin,
+  recordSuccessfulLogin,
+  LoginLockedError,
+} from "../../utils/loginSecurity.js";
+
+/** Legacy hash of "123456" — only used until ADMIN_PASSWORD_HASH is set. */
+const LEGACY_ADMIN_PASSWORD_HASH = "$2a$12$52p0Q2jiVrBK6DYGlQOa/.yM2RncNdU2xfHl4KRHoPU1Zu3EhiJnO";
+let warnedLegacyAdminHash = false;
+function getAdminPasswordHash() {
+  const fromEnv = String(process.env.ADMIN_PASSWORD_HASH || "").trim();
+  if (/^\$2[aby]\$\d{2}\$/.test(fromEnv)) return fromEnv;
+  if (!warnedLegacyAdminHash) {
+    warnedLegacyAdminHash = true;
+    logger.warn("ADMIN_PASSWORD_HASH is not set — admin login still uses the default password. Set it in .env.");
+  }
+  return LEGACY_ADMIN_PASSWORD_HASH;
+}
 // import { sendNotification } from "../../utils/notifications.js";
 import { sendAdminEmailToUser } from "../../utils/emailservice.js";
 import {
@@ -85,22 +104,36 @@ class adminService {
     });
   }
 
-  async adminLogin(email, password) {
+  /**
+   * Admin panel sign-in. The single admin's password comes from ADMIN_PASSWORD_HASH
+   * (bcrypt). Same brute-force rules as customer login: 3 wrong passwords lock the
+   * account for 5 minutes, and every sign-in / wrong attempt is alerted by SMS + email.
+   */
+  async adminLogin(email, password, ctx = null) {
     try {
       const user = await User.findOne({
-        email: email.toLowerCase(),
+        email: String(email || "").toLowerCase(),
         role: "admin",
       });
+      // Same answer for unknown email and wrong password, so the admin email can't be probed.
       if (!user) {
-        throw new NotFoundError("User not found");
+        throw new BadRequestError("Invalid email or password");
       }
-      const isPasswordValid = await bcrypt.compare(
-        password,
-        "$2a$12$52p0Q2jiVrBK6DYGlQOa/.yM2RncNdU2xfHl4KRHoPU1Zu3EhiJnO", // 123456
-      );
+      assertLoginNotLocked(user);
+
+      const context = ctx || { ip: "unknown", location: "Unknown location", device: "Unknown device" };
+      const isPasswordValid = await bcrypt.compare(String(password || ""), getAdminPasswordHash());
       if (!isPasswordValid) {
-        throw new BadRequestError("Invalid password");
+        const state = await recordFailedLogin(user, context, { credential: "password", path: "/admin/login" });
+        if (state.locked) throw new LoginLockedError(state.retryAfterSec, state.lockedUntil);
+        throw new BadRequestError(
+          `Invalid email or password. ${state.attemptsRemaining} attempt${state.attemptsRemaining === 1 ? "" : "s"} left before a 5-minute lock.`,
+        );
       }
+      await recordSuccessfulLogin(user, context, {
+        description: "Signed in to the admin panel",
+        path: "/admin/login",
+      });
       const payload = {
         _id: user._id,
         role: user.role,
@@ -110,7 +143,9 @@ class adminService {
       const refreshToken = generateRefreshToken(payload);
       return { user, accessToken, refreshToken };
     } catch (error) {
-      logger.error("method adminLogin in adminService failed", error);
+      if (!(error instanceof LoginLockedError) && !(error instanceof BadRequestError)) {
+        logger.error("method adminLogin in adminService failed", error);
+      }
       throw error;
     }
   }

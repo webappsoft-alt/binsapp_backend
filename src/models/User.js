@@ -243,6 +243,39 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    /** Last successful login (OTP verified). Managed by utils/loginSecurity.js. */
+    lastLogin: {
+      type: Date,
+      default: null,
+    },
+    /** Login attempts, lockout and recent login history. Managed by utils/loginSecurity.js. */
+    loginSecurity: {
+      failedAttempts: { type: Number, default: 0 },
+      totalFailedAttempts: { type: Number, default: 0 },
+      loginCount: { type: Number, default: 0 },
+      lockUntil: { type: Date, default: null },
+      lastFailedAt: { type: Date, default: null },
+      lastFailedIp: { type: String, default: null },
+      lastFailedLocation: { type: String, default: null },
+      lastFailedDevice: { type: String, default: null },
+      lastLoginAt: { type: Date, default: null },
+      lastLoginIp: { type: String, default: null },
+      lastLoginLocation: { type: String, default: null },
+      lastLoginDevice: { type: String, default: null },
+      recentAttempts: {
+        type: [
+          {
+            _id: false,
+            at: Date,
+            success: Boolean,
+            ip: String,
+            location: String,
+            device: String,
+          },
+        ],
+        default: [],
+      },
+    },
   },
   {
     timestamps: true,

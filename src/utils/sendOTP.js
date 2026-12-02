@@ -252,7 +252,6 @@ export async function verifyCode(phone, code) {
     const parsed = parseTwilioError({ ...twilioData, status: twilioStatus });
     logger.error("Error verifying verification code:", {
       phone,
-      code,
       ...parsed,
     });
     return {

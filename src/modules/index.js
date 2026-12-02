@@ -24,6 +24,7 @@ import publicSalesAgentRoutes from "./sales_agent/public.routes.js";
 import binsProvidersRoutes from "./bins_providers/routes.js";
 import providerLeadsRoutes from "./provider_leads/routes.js";
 import cenzoRoutes from "./cenzo/routes.js";
+import activityRoutes from "./activity/routes.js";
 import builderOfferRoutes, {
   companyBuilderOfferRouter,
   adminBuilderOfferRouter,
@@ -224,6 +225,7 @@ app.use("/public/provider-leads", providerLeadsRoutes);
 app.use("/provider-leads", providerLeadsRoutes);
 app.use("/public/cenzo", cenzoRoutes);
 app.use("/cenzo", cenzoRoutes);
+app.use("/activity", activityRoutes);
 // Image Uploading & HEIC Conversion
 const HEIC_FTYP_BRANDS = new Set([
   "heic",

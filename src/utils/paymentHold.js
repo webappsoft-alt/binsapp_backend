@@ -227,6 +227,21 @@ export async function validateSavedCardPaymentMethod({ customerId }) {
         message: "No saved payment card found. Save a card before broadcasting.",
       };
     }
+    let customer = null;
+    try {
+      customer = await stripe.customers.retrieve(customerId);
+    } catch (customerError) {
+      logger.warn("validateSavedCardPaymentMethod customer lookup failed", {
+        customerId,
+        error: customerError.message,
+      });
+    }
+
+    const defaultPaymentMethodId =
+      typeof customer?.invoice_settings?.default_payment_method === "string"
+        ? customer.invoice_settings.default_payment_method
+        : customer?.invoice_settings?.default_payment_method?.id || null;
+
     return {
       valid: true,
       paymentMethodId: pm.id,
@@ -236,7 +251,17 @@ export async function validateSavedCardPaymentMethod({ customerId }) {
         last4: pm.card?.last4 || "****",
         expMonth: pm.card?.exp_month || null,
         expYear: pm.card?.exp_year || null,
+        funding: pm.card?.funding || null,
+        country: pm.card?.country || null,
+        fingerprint: pm.card?.fingerprint || null,
+        billingName: pm.billing_details?.name || customer?.name || null,
+        billingEmail: pm.billing_details?.email || customer?.email || null,
+        billingPhone: pm.billing_details?.phone || customer?.phone || null,
+        billingPostalCode: pm.billing_details?.address?.postal_code || null,
+        billingCountry: pm.billing_details?.address?.country || customer?.address?.country || null,
+        isDefault: defaultPaymentMethodId ? defaultPaymentMethodId === pm.id : false,
       },
+      stripeCustomerId: customerId,
     };
   } catch (error) {
     logger.error("validateSavedCardPaymentMethod failed", {

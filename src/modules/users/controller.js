@@ -6,7 +6,7 @@ import {
   updateStats,
   updateLatLongs,
 } from "./service.js";
-import { InternalServerError, BadRequestError } from "../../utils/apiError.js";
+import { InternalServerError, BadRequestError, ForbiddenError } from "../../utils/apiError.js";
 
 /**
  * @desc Get logged-in user's information
@@ -57,7 +57,12 @@ export async function updateProfileController(req, res, next) {
   try {
     const userId = req.params.id || req.user._id;
     const updates = req.body;
-    // console.log("updates", updates);
+    // Never let a user grant themselves admin through their own profile.
+    const PRIVILEGED = ["admin", "superadmin"];
+    const isAdmin = PRIVILEGED.includes(String(req.user?.role || ""));
+    if (!isAdmin && (PRIVILEGED.includes(String(updates?.role || "").toLowerCase()) || PRIVILEGED.includes(String(updates?.type || "").toLowerCase()))) {
+      throw new ForbiddenError("You cannot change your account to this role");
+    }
 
     // const user = await userinfo(userId);
 

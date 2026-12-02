@@ -1,6 +1,7 @@
 import companyService from "./service.js";
 import * as commercialService from "./commercialService.js";
 import Company from "../../models/Company.js";
+import { ForbiddenError } from "../../utils/apiError.js";
 
 export const createCompany = async (req, res, next) => {
   try {
@@ -17,6 +18,12 @@ export const createCompany = async (req, res, next) => {
 
 export const updateCompany = async (req, res, next) => {
   try {
+    // Only the company's owner (or an admin) may edit it.
+    const isAdmin = ["admin", "superadmin"].includes(String(req.user?.role || ""));
+    if (!isAdmin) {
+      const owned = await Company.exists({ _id: req.params.id, user: req.user._id });
+      if (!owned) throw new ForbiddenError("You can only edit your own company");
+    }
     const company = await companyService.updateCompany(req.params.id, req.body);
     res.status(200).json({
       status: "success",

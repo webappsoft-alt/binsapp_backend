@@ -14,6 +14,7 @@ import {
   ConflictError,
   NotFoundError,
   InternalServerError,
+  ApiError as ApiErrorBase,
 } from "../../utils/apiError.js";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
@@ -29,6 +30,13 @@ import {
 } from "../../utils/phone.js";
 import { isStaticOtpPhone } from "../../utils/staticOtpPhones.js";
 import { toErrorMessage } from "../../utils/errorMessage.js";
+import {
+  assertLoginNotLocked,
+  recordFailedLogin,
+  recordSuccessfulLogin,
+  LoginLockedError,
+  MAX_FAILED_LOGIN_ATTEMPTS,
+} from "../../utils/loginSecurity.js";
 import config from "../../config/env.js";
 // import { logger } from "../../config/logger.js";
 import twilio from "twilio";
@@ -236,6 +244,9 @@ export async function sendOtp(phone, hash) {
     else if (existingUser.status === "deactivated")
       throw new BadRequestError("Your account is deactivated");
 
+    // Locked after too many wrong codes: refuse before spending an SMS.
+    assertLoginNotLocked(existingUser);
+
     const Token = generateIdToken(existingUser._id);
     let result;
     if (useStaticOtp) {
@@ -255,6 +266,7 @@ export async function sendOtp(phone, hash) {
     };
   } catch (error) {
     if (
+      error instanceof LoginLockedError ||
       error instanceof BadRequestError ||
       error instanceof InternalServerError ||
       error instanceof UnauthorizedError ||
@@ -275,11 +287,24 @@ export async function sendOtp(phone, hash) {
 }
 
 // STEP 2: Verify OTP
-export async function verifyOtp(fcmtoken, code, token) {
+/** Twilio said the code itself was wrong/expired (counts as a wrong attempt), not an outage. */
+function isWrongCodeResult(result) {
+  if (!result || result.success) return false;
+  if (!result.error) return true; // status "pending" = wrong code
+  const status = Number(result.error.httpStatus);
+  return status === 400 || status === 404;
+}
+
+export async function verifyOtp(fcmtoken, code, token, loginContext = null) {
   try {
     const user = jwt.verify(token, config.get("jwtIDPrivateKey"));
 
     const newUser = await User.findOne({ _id: user._id });
+    if (!newUser) throw new NotFoundError("User not found");
+
+    // Refuse while locked — the code is not even checked.
+    assertLoginNotLocked(newUser);
+
     let result;
     let success = true;
     const staticOtp = isStaticOtpPhone(newUser.phone);
@@ -290,12 +315,18 @@ export async function verifyOtp(fcmtoken, code, token) {
       result = await verifyCode(newUser.phone, code);
       success = result.success;
     }
-    // console.log("newUser", newUser, "code", code);
+    const ctx = loginContext || { ip: "unknown", location: "Unknown location", device: "Unknown device" };
     if (success) {
       if (fcmtoken) {
         newUser.fcmtoken = fcmtoken;
       }
       await newUser.save();
+      // Skip the "new login" alert for the very first sign-in right after sign-up.
+      const isFreshSignup =
+        !newUser.lastLogin &&
+        newUser.createdAt &&
+        Date.now() - new Date(newUser.createdAt).getTime() < 60 * 60 * 1000;
+      await recordSuccessfulLogin(newUser, ctx, { notify: !isFreshSignup });
       const populatedUser = await User.findById(newUser._id).populate([
         "junkRemoval",
         "treeRemoval",
@@ -312,11 +343,27 @@ export async function verifyOtp(fcmtoken, code, token) {
         user: populatedUser,
       };
     } else {
-      console.log(result.error);
-      throw new BadRequestError("OTP verification failed");
+      if (!isWrongCodeResult(result)) {
+        // Twilio outage / auth problem: not the user's fault, don't count it.
+        throw new BadRequestError("OTP verification failed");
+      }
+      const state = await recordFailedLogin(newUser, ctx);
+      if (state.locked) {
+        throw new LoginLockedError(state.retryAfterSec, state.lockedUntil);
+      }
+      throw new BadRequestError(
+        `Incorrect code. ${state.attemptsRemaining} attempt${state.attemptsRemaining === 1 ? "" : "s"} left before login is locked for a few minutes.`,
+        [],
+        {
+          attemptsRemaining: state.attemptsRemaining,
+          maxAttempts: MAX_FAILED_LOGIN_ATTEMPTS,
+        },
+      );
     }
   } catch (error) {
-    console.log(error);
+    if (!(error instanceof ApiErrorBase)) {
+      logger.error("verifyOtp.unhandled", { errorName: error?.name, errorMessage: error?.message });
+    }
     throw error;
   }
 }

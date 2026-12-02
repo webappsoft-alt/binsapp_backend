@@ -6,10 +6,12 @@ import {
 } from "../../utils/equipmentCounts.js";
 import Company from "../../models/Company.js";
 import adminService from "./service.js";
+import { getLoginContext } from "../../utils/loginSecurity.js";
 export async function adminLogin(req, res, next) {
   try {
     const { email, password } = req.body;
-    const user = await adminService.adminLogin(email, password);
+    // Sign-in / wrong-password logging, lock and alerts happen in adminService.adminLogin.
+    const user = await adminService.adminLogin(email, password, await getLoginContext(req));
     res.status(200).json({
       success: true,
       message: "Admin logged in successfully",

@@ -62,6 +62,11 @@ export class ApiError extends Error {
       correlationId: res.locals?.correlationId || null,
     };
 
+    for (const key of ["attemptsRemaining", "maxAttempts"]) {
+      const value = Number(this.metadata?.[key]);
+      if (Number.isInteger(value) && value >= 0) response[key] = value;
+    }
+
     if (this.errors.length > 0) response.errors = this.errors;
     if (this.metadata?.twilio) {
       response.twilio = this.metadata.twilio;

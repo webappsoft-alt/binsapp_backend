@@ -18,6 +18,17 @@ import {
 } from "../../utils/apiError.js";
 import { logger } from "../../config/logger.js";
 import { toErrorMessage } from "../../utils/errorMessage.js";
+import { getLoginContext, getLoginStatusByPhone } from "../../utils/loginSecurity.js";
+
+// POST /auth/login-status — is this number locked after wrong codes? (checked before sending an OTP)
+export async function loginStatusController(req, res, next) {
+  try {
+    const status = await getLoginStatusByPhone(req.body?.phone);
+    res.status(200).json({ success: true, ...status });
+  } catch (err) {
+    next(err);
+  }
+}
 
 export async function verifyUserApplication(req, res, next) {
   try {
@@ -33,7 +44,6 @@ export async function verifyUserApplication(req, res, next) {
 export async function sendOtpController(req, res, next) {
   try {
     const { phone, hash } = req.body;
-    console.log("hash", hash);
     // logger.info("auth.send-otp.request", {
     //   method: req.method,
     //   route: req.originalUrl,
@@ -81,7 +91,8 @@ export async function verifyOtpController(req, res, next) {
     const fcmtoken =
       req.body.fcmtoken ?? req.body.fcmToken ?? req.body.fcm_token ?? null;
     const { code, token } = req.body;
-    const result = await verifyOtp(fcmtoken, code, token);
+    const loginContext = await getLoginContext(req);
+    const result = await verifyOtp(fcmtoken, code, token, loginContext);
     res.status(200).json({ success: true, ...result });
   } catch (err) {
     logger.error("auth.verify-otp.failure", {

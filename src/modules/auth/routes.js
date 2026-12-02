@@ -26,8 +26,69 @@ import {
 } from "./validation.js";
 import { otpSendGuard } from "../../middlewares/otpSendGuard.js";
 import { otpPhonePrep } from "../../middlewares/otpPhonePrep.js";
+import { loginStatusController } from "./controller.js";
+import {
+  getLoginStatusByPhone,
+  LoginLockedError,
+} from "../../utils/loginSecurity.js";
+import rateLimit from "express-rate-limit";
 
 const router = express.Router();
+
+/** Refuse send-otp while the number is locked, before any OTP limit is consumed. */
+async function loginLockGuard(req, res, next) {
+  try {
+    const status = await getLoginStatusByPhone(req.body?.phone);
+    if (status.locked) {
+      return next(new LoginLockedError(status.retryAfterSec, status.lockedUntil));
+    }
+    next();
+  } catch {
+    next(); // fail open: the lock is enforced again in verify-otp
+  }
+}
+
+const loginStatusLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: { success: false, message: "Too many requests. Please slow down." },
+});
+
+/**
+ * @swagger
+ * /api/auth/login-status:
+ *   post:
+ *     summary: Check whether a phone number is temporarily locked after wrong login codes
+ *     description: Called by the login page while the user types, before sending an OTP.
+ *     tags: [Authentication]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [phone]
+ *             properties:
+ *               phone:
+ *                 type: string
+ *                 example: "+1234567890"
+ *     responses:
+ *       200:
+ *         description: Lock status
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success: { type: boolean, example: true }
+ *                 locked: { type: boolean, example: false }
+ *                 retryAfterSec: { type: integer, example: 0 }
+ *                 lockedUntil: { type: string, nullable: true }
+ *                 attemptsRemaining: { type: integer, example: 3 }
+ */
+router.post("/login-status", loginStatusLimiter, otpPhonePrep, loginStatusController);
 
 // NOTE: OTP rate limiting is handled entirely by otpSendGuard (otpProtection),
 // which is Redis-backed and therefore inspectable + resettable per number via
@@ -120,6 +181,7 @@ router.post(
   "/send-otp",
   otpPhonePrep,
   validate(sendOTPSchecma),
+  loginLockGuard,
   otpSendGuard,
   sendOtpController,
 );

@@ -1,5 +1,31 @@
 import Support from "../../models/Support.js";
 import supportService from "./service.js";
+import { getLoginContext } from "../../utils/loginSecurity.js";
+
+/** GET /api/support/security-report/:ref */
+export const getSecurityReport = async (req, res, next) => {
+  try {
+    const data = await supportService.getSecurityReport(req.params.ref);
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** POST /api/support/security-report { ref, note } */
+export const createSecurityReport = async (req, res, next) => {
+  try {
+    const ctx = await getLoginContext(req);
+    const { support, duplicate } = await supportService.createSecurityReport(req.body.ref, req.body.note, ctx);
+    res.status(duplicate ? 200 : 201).json({
+      success: true,
+      message: duplicate ? "You already reported this — our team is on it." : "Thanks — our security team has been alerted.",
+      data: { supportId: support?.supportId || null, duplicate },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 export const createSupport = async (req, res, next) => {
   try {

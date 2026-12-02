@@ -32,6 +32,25 @@ const supportSchema = new mongoose.Schema({
     index: true,
   },
   history: Array,
+  // "account_security" tickets (e.g. "this sign-in wasn't me") are urgent for admins.
+  category: {
+    type: String,
+    enum: ["general", "account", "account_security", "billing", "order"],
+    default: "general",
+    index: true,
+  },
+  priority: { type: String, enum: ["normal", "urgent"], default: "normal", index: true },
+  // The reported sign-in: activity-log entry + what it showed (when, device, location, IP).
+  securityReport: {
+    activity: { type: mongoose.Schema.Types.ObjectId, ref: "ActivityLog" },
+    kind: String,
+    at: Date,
+    ip: String,
+    device: String,
+    location: String,
+    reporterIp: String,
+    reporterDevice: String,
+  },
   attended: {
     type: Boolean,
     default: false,
@@ -41,5 +60,10 @@ const supportSchema = new mongoose.Schema({
     default: false,
   },
 });
+
+supportSchema.index(
+  { "securityReport.activity": 1 },
+  { unique: true, partialFilterExpression: { "securityReport.activity": { $exists: true } } },
+);
 
 export default mongoose.model("Support", supportSchema);

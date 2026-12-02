@@ -2816,6 +2816,7 @@ export async function getOfferPaymentSetup(userId) {
     paymentMethod: "card",
     ready: Boolean(check.valid),
     cardSummary: check.cardSummary || null,
+    stripeCustomerId: check.stripeCustomerId || owner?.cus_id || null,
     message: check.valid ? "" : check.message,
   };
 }

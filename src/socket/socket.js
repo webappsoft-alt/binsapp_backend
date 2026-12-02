@@ -90,6 +90,13 @@ import {
   scheduleSidebarCountsBroadcast,
   isCountChangingSocketEvent,
 } from "../modules/admin/sidebarCounts.js";
+import {
+  registerPresenceIO,
+  presenceConnect,
+  presenceSetContext,
+  presenceDisconnect,
+} from "../utils/presence.js";
+import { attachSocketActivity, socketContext } from "../utils/activityLogger.js";
 
 // Map to track connected users (userId -> socketId)
 export const connectedUsers = new Map();
@@ -255,6 +262,7 @@ export const initSocket = (server) => {
   });
 
   registerSidebarCountsIO(io);
+  registerPresenceIO(io);
 
   io.on("connection", (socket) => {
     const chatUploadedUrls = new Set();
@@ -275,6 +283,13 @@ export const initSocket = (server) => {
 
     connectedUsers.set(socket.user._id.toString(), socket.id);
     socket.join(`user_${socket.user._id}`);
+
+    // Live presence (admin "online now" / daily active) + activity log of socket actions.
+    presenceConnect(socket);
+    socketContext(socket)
+      .then((ctx) => presenceSetContext(socket, ctx))
+      .catch(() => {});
+    attachSocketActivity(socket);
 
     // Admin sidebar badges: state-changing socket events refresh the counts (debounced).
     socket.onAny((event) => {
@@ -6300,6 +6315,7 @@ export const initSocket = (server) => {
 
     // Handle disconnect
     socket.on("disconnect", () => {
+      presenceDisconnect(socket);
       connectedUsers.delete(socket.user._id.toString());
       logger.info(
         `User disconnected: ${socket.user._id}, socket id: ${socket.id}`,

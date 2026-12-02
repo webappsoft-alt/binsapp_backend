@@ -32,6 +32,7 @@ import { swaggerDocs } from "./swagger.js";
 import { stripeWebhookController } from "../modules/payment/webhookController.js";
 import { registerAccountDeletionRoutes } from "./accountDeletionRoutes.js";
 import { sidebarCountsWriteHook } from "../modules/admin/sidebarCounts.js";
+import { activityHttpHook } from "../utils/activityLogger.js";
 const app = express();
 // // const server = createServer(app);
 app.use(express.static("public"));
@@ -466,6 +467,8 @@ app.use((req, res, next) => {
 });
 // Admin sidebar badges: refresh connected admins after any successful write.
 app.use("/api", sidebarCountsWriteHook);
+// Activity log + daily active users (records after the response, never blocks it).
+app.use("/api", activityHttpHook);
 app.use("/api", routes);
 swaggerDocs(app);
 
