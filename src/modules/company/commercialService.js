@@ -35,6 +35,7 @@ import {
   buildServiceQueryForType,
 } from "../../utils/dustbinMatching.js";
 import { computeSplit } from "../../utils/paymentHold.js";
+import { requiresCompletionChoice } from "../../utils/overageHold.js";
 import { scheduleOrderExpiry } from "../../utils/orderExpiryService.js";
 import logger from "../../config/logger.js";
 
@@ -949,6 +950,14 @@ export async function recordOrderWeight(
     overagePerTon,
     overageEnforced,
   });
+
+  // Orders with an active overage hold are charged only on Complete Job
+  // (scale ticket → collected from the hold). Recording weight early must
+  // not bill it a second time.
+  if (requiresCompletionChoice(order)) {
+    overage.mayApply = overage.overageTons > 0;
+    overage.billed = false;
+  }
 
   order.actualWeight = weight;
   if (slipImage) {

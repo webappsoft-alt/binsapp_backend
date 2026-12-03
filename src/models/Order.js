@@ -529,8 +529,51 @@ const orderSchema = new mongoose.Schema(
     overageAmount: { type: Number, default: 0 },
     overageStatus: {
       type: String,
-      enum: ["none", "may_apply", "billed", "waived"],
+      enum: ["none", "may_apply", "billed", "waived", "collected", "payment_failed"],
       default: "none",
+    },
+    // Mandatory temporary overage authorization (card dumpster orders).
+    // Placed at provider accept (separate from the base rental charge) and
+    // settled by the provider's Complete Job choice. See utils/overageHold.js.
+    overageHold: {
+      type: new mongoose.Schema(
+        {
+          status: {
+            type: String,
+            enum: [
+              "active", // authorized, waiting for Complete Job choice
+              "settling", // Complete Job in progress (lock)
+              "released", // no overage — whole hold released
+              "settled", // overage collected, unused part released
+              "payment_failed", // collection failed — needs follow-up
+              "expired", // authorization lapsed and could not be renewed
+            ],
+            default: "active",
+          },
+          paymentId: { type: String, default: null },
+          paymentMethodId: { type: String, default: null },
+          amount: { type: Number, default: 0 },
+          sizeKey: { type: String, default: "" },
+          heavy: { type: Boolean, default: false },
+          authorizedAt: { type: Date, default: null },
+          reauthCount: { type: Number, default: 0 },
+          reauthFailedAt: { type: Date, default: null },
+          completionMode: {
+            type: String,
+            enum: ["no_overage", "overage", null],
+            default: null,
+          },
+          capturedAmount: { type: Number, default: 0 },
+          extraChargeAmount: { type: Number, default: 0 },
+          extraChargePaymentId: { type: String, default: null },
+          unpaidAmount: { type: Number, default: 0 },
+          releasedAt: { type: Date, default: null },
+          settledAt: { type: Date, default: null },
+          failureMessage: { type: String, default: "" },
+        },
+        { _id: false },
+      ),
+      default: undefined,
     },
     reAssign: {
       type: Boolean,

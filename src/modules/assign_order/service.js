@@ -22,6 +22,12 @@ import { sendOrderEmailToUser } from "../../utils/emailservice.js";
 import TransactionModel from "../../models/Transaction.js";
 import OrderTimeline from "../../models/OrderTimeline.js";
 import { computeSplit, captureHold } from "../../utils/paymentHold.js";
+import {
+  requiresCompletionChoice,
+  validateCompletionChoice,
+  settleOverageHold,
+} from "../../utils/overageHold.js";
+import { notifyCommercialParties } from "../../utils/commercialNotify.js";
 import orderMessages, { timelineEntry } from "../../utils/orderMessages.js";
 import {
   buttonTemplate,
@@ -401,7 +407,7 @@ class AssignOrderService {
       throw error;
     }
   }
-  async completeOrderAssignUser(orderId, senderId) {
+  async completeOrderAssignUser(orderId, senderId, completion = null) {
     const updatedSession = await Order.findOne({
       _id: orderId,
       status: "accepted",
@@ -416,6 +422,18 @@ class AssignOrderService {
 
     if (updatedSession == null) {
       throw new NotFoundError("Order not found.");
+    }
+
+    // Mandatory Complete Job choice when an overage hold is on the order
+    // (throws a BadRequestError with a provider-friendly message if missing).
+    let overageSettlement = null;
+    if (requiresCompletionChoice(updatedSession)) {
+      validateCompletionChoice(updatedSession, completion);
+      overageSettlement = await settleOverageHold(
+        updatedSession,
+        completion,
+        senderId,
+      );
     }
 
     await this.releaseServiceBooking(updatedSession);
@@ -613,7 +631,10 @@ class AssignOrderService {
         },
       },
     );
-    return formatOrderPayload(updatedSession, PRICING_ROLES.OWNER);
+    return {
+      ...formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+      overageSettlement,
+    };
   }
 
   async releaseServiceBooking(order) {
@@ -2503,6 +2524,26 @@ class AssignOrderService {
       order.pickupWorkflow.status = "picked_up";
       order.pickupWorkflow.pickedUpAt = pickedUpAt;
       await order.save();
+
+      // Overage-hold orders close only after the provider picks
+      // "No overage" or uploads the scale ticket on Complete Job.
+      if (requiresCompletionChoice(order)) {
+        notifyCommercialParties({
+          actorId: driverUserId,
+          operator: order.to_id,
+          type: "complete_job_required",
+          title: "Picked up — finish Complete Job",
+          description:
+            "The dumpster was picked up. Open the job and choose “No overage” or upload the disposal scale ticket to close it.",
+          orderId: order._id.toString(),
+          metadata: { action: "complete_job_required" },
+          notifyAdmin: false,
+        }).catch(() => {});
+        return {
+          ...formatOrderPayload(order, PRICING_ROLES.DRIVER),
+          awaitingCompletionChoice: true,
+        };
+      }
 
       // Trigger full order completion and financial settlement
       return await this.completeOrderAssignUser(orderId, order.to_id);

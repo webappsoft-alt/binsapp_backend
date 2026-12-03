@@ -141,6 +141,7 @@ export const completeOrderAssignUser = async (req, res, next) => {
     const updatedSession = await service.completeOrderAssignUser(
       orderId,
       senderId,
+      req.body?.completion || null,
     );
     res.status(200).json({
       success: true,

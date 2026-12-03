@@ -15,6 +15,7 @@ import { initSalesAgentJobs } from "../modules/sales_agent/jobs/index.js";
 import { runAutomaticExchangeScan } from "../modules/builderOffer/autoExchangeJob.js";
 import { runScheduledFinalPickupScan } from "../modules/builderOffer/autoFinalPickupJob.js";
 import { runRecurringRotationReminderScan } from "../modules/builderOffer/recurringRotationService.js";
+import { reauthorizeExpiringHolds, releaseHoldsOnCancelledOrders } from "./overageHold.js";
 
 async function resolveCommercialPerDiemRate(order) {
   if (order.perDiemRateSnapshot != null && Number(order.perDiemRateSnapshot) > 0) {
@@ -321,6 +322,20 @@ export const cronjobs = () => {
       logger.info("final_pickup.scan.done", result);
     } catch (error) {
       logger.error("final_pickup.scan.failed", error);
+    }
+  });
+
+  // Overage holds: renew card authorizations before the ~7-day limit and
+  // release any hold left on a cancelled order (hourly).
+  cron.schedule("45 * * * *", async () => {
+    try {
+      const renewed = await reauthorizeExpiringHolds();
+      const cleaned = await releaseHoldsOnCancelledOrders();
+      if (renewed.checked || cleaned.released) {
+        logger.info("overage_hold.scan.done", { ...renewed, ...cleaned });
+      }
+    } catch (error) {
+      logger.error("overage_hold.scan.failed", error);
     }
   });
 

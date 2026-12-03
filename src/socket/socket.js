@@ -40,6 +40,15 @@ import {
   stripeClient,
 } from "../utils/paymentHold.js";
 import {
+  placeOverageHold,
+  cancelPlacedHold,
+  notifyHoldFailure,
+  requiresCompletionChoice,
+  validateCompletionChoice,
+  settleOverageHold,
+  quoteHold,
+} from "../utils/overageHold.js";
+import {
   scheduleOrderExpiry,
   cancelOrderExpiry,
 } from "../utils/orderExpiryService.js";
@@ -1595,7 +1604,9 @@ export const initSocket = (server) => {
               : {}),
           };
           let orderTonnageFields = {};
+          let holdQuoteSize = "";
           if (commercialQuote) {
+            holdQuoteSize = commercialQuote.size || "";
             orderTonnageFields = {
               commercialSize: commercialQuote.size,
               standardTons: commercialQuote.tonnage.standardTons,
@@ -1614,6 +1625,7 @@ export const initSocket = (server) => {
             if (dId && isValidObjectId(dId)) {
               catalogD = await Dumbster.findById(dId).lean();
             }
+            holdQuoteSize = catalogD?.size || "";
             const stdTons =
               Number(catalogD?.tons) > 0
                 ? Number(catalogD.tons)
@@ -1657,6 +1669,23 @@ export const initSocket = (server) => {
               overagePerTon: ovrRate,
               overageEnforced: ovrRate > 0,
             };
+          }
+
+          // Lock the overage hold amount shown at checkout onto the order, so
+          // the hold placed at accept matches what the customer was told.
+          if (
+            holdQuoteSize &&
+            !["wallet", "invoice"].includes(resolvedPaymentType)
+          ) {
+            try {
+              orderMetadata.overageHoldQuote = await quoteHold({
+                size: holdQuoteSize,
+                category: categoryFinal,
+                subCategory: subCategoryFinal,
+              });
+            } catch (quoteErr) {
+              logger.error("overage hold quote failed", quoteErr);
+            }
           }
 
           const newRequest = await Order.create({
@@ -3023,7 +3052,25 @@ export const initSocket = (server) => {
             // deducted from the customer's card the moment the owner accepts.
             // The payout transfer to the owner still happens later, at order
             // completion (via Stripe Connect).
-            const captureResult = await captureHold(matchedOrder.paymentId);
+            //
+            // Mandatory overage hold: a SEPARATE temporary authorization is
+            // placed first. If it cannot be authorized we stop here — the
+            // base rental is not captured and nothing is dispatched.
+            const holdResult = await placeOverageHold(matchedOrder);
+            const captureResult = holdResult.success
+              ? await captureHold(matchedOrder.paymentId)
+              : { success: false, message: holdResult.message };
+            if (
+              holdResult.success &&
+              holdResult.hold &&
+              !captureResult.success &&
+              !captureResult.alreadyCaptured
+            ) {
+              await cancelPlacedHold(holdResult.hold);
+            }
+            if (!holdResult.success) {
+              notifyHoldFailure(matchedOrder, holdResult.message).catch(() => {});
+            }
 
             if (!captureResult.success && !captureResult.alreadyCaptured) {
               try {
@@ -3065,14 +3112,16 @@ export const initSocket = (server) => {
               return callback({
                 success: false,
                 title: "Payment Error",
-                message:
-                  "Could not charge the customer's card. Please try again.",
+                message: holdResult.success
+                  ? "Could not charge the customer's card. Please try again."
+                  : "The customer's card could not be authorized for the required overage hold. The customer has been asked to update their payment method.",
               });
             }
 
             if (!matchedOrder.metadata) matchedOrder.metadata = {};
             matchedOrder.metadata.paymentHoldStatus = "captured";
             matchedOrder.metadata.capturedAt = new Date();
+            if (holdResult.hold) matchedOrder.overageHold = holdResult.hold;
             await matchedOrder.save();
           }
 
@@ -4338,7 +4387,7 @@ export const initSocket = (server) => {
     );
 
     // Event: Renter updates the order status (e.g., Complete or Cancel), processes Stripe payouts/refund requests
-    socket.on("update-order-renter", async ({ orderId, status }, callback) => {
+    socket.on("update-order-renter", async ({ orderId, status, completion }, callback) => {
       try {
         const senderId = socket.user._id.toString();
         if (!senderId) {
@@ -4380,6 +4429,41 @@ export const initSocket = (server) => {
             message: "Order not found.",
           });
           return;
+        }
+
+        // Mandatory Complete Job choice for orders carrying an overage hold:
+        // "No overage" (release) or "Overage" (scale ticket → collect at the
+        // existing rate, release the rest). Settled before anything else so a
+        // missing/invalid choice leaves the order untouched.
+        let overageSettlement = null;
+        if (status === "completed" && requiresCompletionChoice(updatedSession)) {
+          try {
+            validateCompletionChoice(updatedSession, completion);
+            overageSettlement = await settleOverageHold(
+              updatedSession,
+              completion,
+              senderId,
+            );
+          } catch (choiceErr) {
+            callback({
+              success: false,
+              requiresCompletionChoice: true,
+              title: "Complete Job",
+              message: choiceErr.message || "Could not complete this job.",
+              overageHold: updatedSession.overageHold || null,
+            });
+            return;
+          }
+        } else if (
+          status === "cancelled" &&
+          updatedSession.overageHold?.status === "active"
+        ) {
+          const rel = await releaseHold(updatedSession.overageHold.paymentId);
+          updatedSession.overageHold.status = "released";
+          updatedSession.overageHold.releasedAt = new Date();
+          if (!rel.success) {
+            updatedSession.overageHold.failureMessage = rel.message || "";
+          }
         }
 
         const serviceType = updatedSession.service_type || "Dumbster";
@@ -4775,6 +4859,7 @@ export const initSocket = (server) => {
           order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
           title: completeCopy.operator.title,
           message: completeCopy.operator.description,
+          overageSettlement,
         });
 
         const completeNotify = [
