@@ -1,0 +1,687 @@
+import crypto from "crypto";
+import ExpoBooking from "../../models/ExpoBooking.js";
+import ExpoConfig from "../../models/ExpoConfig.js";
+import config from "../../config/env.js";
+import logger from "../../config/logger.js";
+import { stripeClient as stripe } from "../../utils/paymentHold.js";
+import { sendAdminEmailToUser } from "../../utils/emailservice.js";
+import { BadRequestError, ConflictError, NotFoundError } from "../../utils/apiError.js";
+import {
+  ACH_MIN_DOLLARS,
+  BOOTH_CATEGORIES,
+  EXPO_EVENT_NAME,
+  SPONSOR_PACKAGES,
+  parseBoothId,
+  priceFor,
+  publicCatalog,
+  sponsorLimit,
+  effectivePhase,
+  earlyBirdInfo,
+} from "./catalog.js";
+import { publicRegistration, track } from "./registrations.js";
+import { notifyExpoAdmins } from "./adminAlerts.js";
+
+/** Stripe Checkout sessions last at least 30 min; the hold matches it. */
+const HOLD_MINUTES = 30;
+const DUPLICATE_KEY = 11000;
+
+const money = (n) => `$${Number(n || 0).toLocaleString("en-US")}`;
+const newReference = () => `EXPO-${crypto.randomBytes(4).toString("hex").toUpperCase().slice(0, 7)}`;
+
+function frontendBase() {
+  return String(config.get("redirectFrontendUrl") || "https://binsapp.ai").replace(/\/+$/, "");
+}
+
+async function getConfig() {
+  return ExpoConfig.findOneAndUpdate(
+    { key: "default" },
+    { $setOnInsert: { key: "default" } },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  ).lean();
+}
+
+/** Release holds whose time ran out (so the booth shows as available again). */
+async function releaseExpiredHolds() {
+  const stale = await ExpoBooking.find(
+    { active: true, status: "hold", holdExpiresAt: { $lt: new Date() } },
+    { _id: 1, stripeSessionId: 1 },
+  ).lean();
+  if (!stale.length) return 0;
+  await ExpoBooking.updateMany(
+    { _id: { $in: stale.map((b) => b._id) }, status: "hold" },
+    { $set: { status: "expired", active: false } },
+  );
+  for (const b of stale) {
+    if (b.stripeSessionId) stripe.checkout.sessions.expire(b.stripeSessionId).catch(() => {});
+  }
+  return stale.length;
+}
+
+class ExpoService {
+  async catalog() {
+    const cfg = await getConfig();
+    return {
+      ...publicCatalog(effectivePhase(cfg), cfg),
+      earlyBird: earlyBirdInfo(cfg),
+      checkoutEnabled: cfg.checkoutEnabled,
+      holdMinutes: HOLD_MINUTES,
+      registration: publicRegistration(cfg),
+    };
+  }
+
+  /**
+   * Live status of every booth + sold-out sponsorships, for the floor plan.
+   * Company names only appear when the buyer opted in AND admin approved.
+   */
+  async inventory() {
+    await releaseExpiredHolds();
+    const cfg = await getConfig();
+    const active = await ExpoBooking.find(
+      { active: true },
+      { inventoryKeys: 1, status: 1, company: 1, showPublicly: 1, publicApproved: 1, kind: 1, sponsorPackage: 1 },
+    ).lean();
+
+    const booths = {};
+    const sponsorsTaken = {};
+    for (const b of active) {
+      const secured = b.status === "paid";
+      const name = secured && b.showPublicly && b.publicApproved ? b.company?.name || null : null;
+      for (const key of b.inventoryKeys) {
+        if (key.startsWith("booth:")) {
+          // hold / processing / invoiced all show as "on hold" — never as secured.
+          booths[key.slice(6)] = { status: secured ? "secured" : "hold", company: name, sponsor: b.kind === "sponsor" ? b.sponsorPackage : null };
+        } else if (key.startsWith("sponsor:")) {
+          const pkg = key.slice(8).split("#")[0];
+          sponsorsTaken[pkg] = (sponsorsTaken[pkg] || 0) + 1;
+        }
+      }
+    }
+    const sponsors = Object.fromEntries(
+      Object.entries(SPONSOR_PACKAGES).map(([k, p]) => {
+        const taken = sponsorsTaken[k] || 0;
+        const limit = sponsorLimit(k, cfg);
+        let available = limit == null ? null : Math.max(0, limit - taken);
+        if (p.boothCategory) {
+          const free = BOOTH_CATEGORIES[p.boothCategory].count -
+            Object.keys(booths).filter((id) => parseBoothId(id)?.category === p.boothCategory).length;
+          available = available == null ? free : Math.min(available, free);
+        }
+        return [k, { limit, taken, available, soldOut: available === 0 }];
+      }),
+    );
+    return { booths, sponsors, updatedAt: new Date() };
+  }
+
+  /**
+   * Start a purchase: hold the item(s), then open a Stripe Checkout page.
+   * Returns the Stripe URL to send the buyer to.
+   */
+  async startCheckout(input) {
+    const cfg = await getConfig();
+    if (!cfg.checkoutEnabled) throw new BadRequestError("Online checkout is paused. Please contact us to reserve.");
+    const phase = effectivePhase(cfg); // early-bird deadline is enforced here too
+
+    // ---- what is being bought, and its price (server-side only)
+    let label;
+    let amount;
+    let booth = null;
+    let sponsorKey = null;
+    if (input.kind === "booth") {
+      booth = parseBoothId(input.boothId);
+      if (!booth) throw new BadRequestError("Unknown booth.");
+      amount = priceFor(booth, phase);
+      label = `${booth.label} ${booth.id}`;
+    } else if (input.kind === "sponsor") {
+      sponsorKey = String(input.sponsorPackage || "");
+      const pkg = SPONSOR_PACKAGES[sponsorKey];
+      if (!pkg) throw new BadRequestError("Unknown sponsorship package.");
+      amount = priceFor(pkg, phase);
+      label = pkg.label;
+      if (pkg.boothCategory) {
+        booth = parseBoothId(input.boothId);
+        if (!booth || booth.category !== pkg.boothCategory) {
+          const c = BOOTH_CATEGORIES[pkg.boothCategory];
+          throw new BadRequestError(`Pick your included ${c.label} (${c.prefix}1–${c.prefix}${c.count}).`);
+        }
+        label = `${pkg.label} + ${booth.label} ${booth.id}`;
+      }
+    } else {
+      throw new BadRequestError("Choose a booth or a sponsorship.");
+    }
+    if (!(amount > 0)) {
+      throw new BadRequestError("This option's price is being finalised. Please contact us to reserve it.");
+    }
+
+    // ---- hold inventory (unique index makes this race-safe)
+    await releaseExpiredHolds();
+    const baseKeys = booth ? [`booth:${booth.id}`] : [];
+    const slots = sponsorSlots(sponsorKey, cfg);
+    if (!slots.length) throw new ConflictError(`${label} is sold out.`);
+
+    let booking = null;
+    let lastErr = null;
+    for (const slot of slots) {
+      try {
+        booking = await ExpoBooking.create({
+          reference: newReference(),
+          kind: input.kind,
+          sponsorPackage: sponsorKey,
+          boothId: booth?.id || null,
+          boothCategory: booth?.category || null,
+          label,
+          inventoryKeys: slot ? [...baseKeys, slot] : baseKeys,
+          active: true,
+          status: "hold",
+          holdExpiresAt: new Date(Date.now() + (HOLD_MINUTES + 2) * 60000),
+          pricePhase: phase,
+          amount,
+          company: {
+            name: input.companyName,
+            contactName: input.contactName,
+            email: input.email,
+            phone: input.phone || "",
+            website: input.website || "",
+            industry: input.industry || "",
+            notes: input.notes || "",
+          },
+          showPublicly: Boolean(input.showPublicly),
+          tracking: { source: input.source || "", utm: input.utm || {} },
+        });
+        break;
+      } catch (err) {
+        if (err?.code !== DUPLICATE_KEY) throw err;
+        lastErr = err;
+      }
+    }
+    if (!booking) {
+      logger.info("expo.checkout.unavailable", { label, err: lastErr?.message });
+      throw new ConflictError(
+        booth
+          ? `${booth.id} was just reserved by someone else. Please pick another location.`
+          : `${label} is no longer available.`,
+      );
+    }
+
+    // ---- Stripe Checkout
+    try {
+      const base = frontendBase();
+      const params = {
+        mode: "payment",
+        customer_email: booking.company.email,
+        client_reference_id: booking.reference,
+        line_items: [
+          {
+            quantity: 1,
+            price_data: {
+              currency: "usd",
+              unit_amount: Math.round(amount * 100),
+              product_data: {
+                name: `${label} — ${EXPO_EVENT_NAME}`,
+                description: `${phase === "standard" ? "Standard" : "Early-bird"} price · Ref ${booking.reference}`,
+              },
+            },
+          },
+        ],
+        payment_method_types: ["card"],
+        // Expo is priced and invoiced in USD — no local-currency conversion.
+        adaptive_pricing: { enabled: false },
+        expires_at: Math.floor(Date.now() / 1000) + HOLD_MINUTES * 60,
+        success_url: `${base}/expo/booking?ref=${booking.reference}&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${base}/expo/booking?ref=${booking.reference}&cancelled=1`,
+        metadata: { flow: "expo", bookingId: String(booking._id), reference: booking.reference },
+        payment_intent_data: {
+          description: `BINS APP Expo · ${label} · ${booking.reference}`,
+          metadata: { flow: "expo", bookingId: String(booking._id), reference: booking.reference },
+        },
+      };
+      let session;
+      if (booking.kind === "sponsor" && amount >= ACH_MIN_DOLLARS) {
+        // Large sponsorships: offer US bank transfer (much lower fees).
+        try {
+          session = await stripe.checkout.sessions.create({ ...params, payment_method_types: ["card", "us_bank_account"] });
+        } catch (achErr) {
+          logger.warn("expo.checkout.ach_unavailable", { message: achErr.message });
+        }
+      }
+      if (!session) session = await stripe.checkout.sessions.create(params);
+
+      booking.stripeSessionId = session.id;
+      await booking.save();
+      return { reference: booking.reference, url: session.url, holdMinutes: HOLD_MINUTES };
+    } catch (err) {
+      await ExpoBooking.updateOne({ _id: booking._id }, { $set: { status: "failed", active: false } });
+      logger.error("expo.checkout.stripe_failed", { message: err.message });
+      throw new BadRequestError("Could not open secure checkout. Please try again.");
+    }
+  }
+
+  /**
+   * Bring a booking up to date with its Stripe Checkout session. Used by the
+   * webhook AND when the buyer lands back on our site — safe to call twice.
+   */
+  async syncFromSession(session) {
+    if (!session?.id || session.metadata?.flow !== "expo") return null;
+    const booking = await ExpoBooking.findOne({ stripeSessionId: session.id });
+    if (!booking) return null;
+
+    const piId = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id;
+    if (piId) booking.stripePaymentIntentId = piId;
+
+    if (session.status === "expired") {
+      if (booking.status === "hold") {
+        booking.status = "expired";
+        booking.active = false;
+      }
+      await booking.save();
+      return booking;
+    }
+    if (session.status !== "complete") return booking;
+
+    const previousStatus = booking.status;
+    if (session.payment_status === "paid") {
+      if (booking.status === "paid" || booking.status === "needs_review") return booking;
+      booking.status = "paid";
+      booking.paidAt = booking.paidAt || new Date();
+    } else if (["hold", "expired"].includes(booking.status)) {
+      // Bank transfer started; keep the item reserved until the bank confirms.
+      booking.status = "processing";
+      booking.holdExpiresAt = null;
+    } else {
+      return booking;
+    }
+
+    // If the hold had lapsed, try to take the item back.
+    booking.active = true;
+    try {
+      await booking.save();
+    } catch (err) {
+      if (err?.code !== DUPLICATE_KEY) throw err;
+      await ExpoBooking.updateOne(
+        { _id: booking._id },
+        { $set: { status: "needs_review", active: false, paidAt: booking.paidAt, adminNotes: "Paid after the hold expired and the item was taken by another buyer — refund or reassign." } },
+      );
+      logger.error("expo.booking.paid_but_taken", { reference: booking.reference });
+      notifyExpoAdmins({
+        kind: "expo_booking_review",
+        path: "/expo-bookings",
+        refId: booking.reference,
+        title: "Expo booking needs review — paid but location taken",
+        description: `${booking.company?.name} paid ${money(booking.amount)} for ${booking.label} after their hold expired and it was taken. Refund or reassign · ${booking.reference}`,
+      });
+      const needsReview = await ExpoBooking.findById(booking._id);
+      await this.sendBookingStatusNotice(needsReview, {
+        subject: `Action needed for your Expo booking — ${booking.reference}`,
+        title: "We received your payment, but need to review your booking",
+        message: "Your payment was received, but the selected location was no longer available when it completed. Our team will contact you to arrange another location or a refund. Please don’t make another payment for this booking.",
+      }).catch((emailErr) =>
+        logger.warn("expo.booking_review_email_failed", { reference: booking.reference, err: emailErr?.message }),
+      );
+      return needsReview;
+    }
+
+    if (booking.status === "paid") await this.sendConfirmation(booking);
+    else if (booking.status === "processing" && previousStatus !== "processing") {
+      await this.sendBookingStatusNotice(booking, {
+        subject: `Expo bank payment processing — ${booking.reference}`,
+        title: "Your Expo bank payment is processing",
+        message: "We received your bank payment request. Your booking is being held while the bank confirms the payment. We’ll email you again when it’s confirmed.",
+      }).catch((err) =>
+        logger.warn("expo.processing_email_failed", { reference: booking.reference, err: err?.message }),
+      );
+      notifyExpoAdmins({
+        kind: "expo_booking_processing",
+        path: "/expo-bookings",
+        refId: booking.reference,
+        title: "Expo bank payment started",
+        description: `${booking.company?.name} is paying ${money(booking.amount)} by bank (ACH) for ${booking.label}. Held until the bank confirms · ${booking.reference}`,
+      });
+    }
+    return booking;
+  }
+
+  /** Mark a bank payment failed and free the item. */
+  async markFailedFromSession(session) {
+    const booking = await ExpoBooking.findOne({ stripeSessionId: session.id });
+    if (!booking || !["hold", "processing"].includes(booking.status)) return booking;
+    booking.status = "failed";
+    booking.active = false;
+    await booking.save();
+    await this.sendBookingStatusNotice(booking, {
+      subject: `Expo payment not completed — ${booking.reference}`,
+      title: "Your Expo payment wasn’t completed",
+      message: `We couldn’t complete the payment for this booking, so the location is no longer being held. You can try again on the <a href="${escapeHtml(frontendBase())}/expo">Expo page</a> or contact our team for help.`,
+    }).catch((err) =>
+      logger.warn("expo.payment_failed_email_failed", { reference: booking.reference, err: err?.message }),
+    );
+    return booking;
+  }
+
+  /** Stripe webhook entry point (checkout.session.* events). */
+  async handleStripeEvent(event) {
+    const session = event.data?.object;
+    if (session?.metadata?.flow !== "expo") return { handled: false, reason: "not_expo" };
+    if (event.type === "checkout.session.async_payment_failed") {
+      await this.markFailedFromSession(session);
+    } else {
+      await this.syncFromSession(session);
+    }
+    return { handled: true };
+  }
+
+  /** Status page after Stripe sends the buyer back. */
+  async bookingStatus(reference, sessionId) {
+    const booking = await ExpoBooking.findOne({ reference: String(reference || "") });
+    if (!booking) throw new NotFoundError("Booking not found.");
+    // Only someone holding the Stripe session id (from the redirect) sees details.
+    if (!sessionId || booking.stripeSessionId !== sessionId) throw new NotFoundError("Booking not found.");
+    if (["hold", "processing"].includes(booking.status)) {
+      const session = await stripe.checkout.sessions.retrieve(sessionId);
+      await this.syncFromSession(session);
+    }
+    const fresh = await ExpoBooking.findById(booking._id).lean();
+    return {
+      reference: fresh.reference,
+      status: fresh.status,
+      label: fresh.label,
+      boothId: fresh.boothId,
+      amount: fresh.amount,
+      pricePhase: fresh.pricePhase,
+      companyName: fresh.company?.name,
+      email: fresh.company?.email,
+      paidAt: fresh.paidAt,
+    };
+  }
+
+  /** Buyer pressed "back" on Stripe: free the item right away. */
+  async cancelHold(reference) {
+    const booking = await ExpoBooking.findOne({ reference: String(reference || ""), status: "hold" });
+    if (!booking) return { released: false };
+    if (booking.stripeSessionId) {
+      const session = await stripe.checkout.sessions.retrieve(booking.stripeSessionId).catch(() => null);
+      if (session?.status === "complete") {
+        await this.syncFromSession(session);
+        return { released: false };
+      }
+      if (session?.status === "open") await stripe.checkout.sessions.expire(booking.stripeSessionId).catch(() => {});
+    }
+    await ExpoBooking.updateOne({ _id: booking._id, status: "hold" }, { $set: { status: "expired", active: false } });
+    return { released: true };
+  }
+
+  async sendConfirmation(booking) {
+    if (booking.confirmationSentAt) return;
+    const claimed = await ExpoBooking.findOneAndUpdate(
+      { _id: booking._id, confirmationSentAt: null },
+      { $set: { confirmationSentAt: new Date() } },
+    );
+    if (!claimed) return;
+    track({ path: booking.kind === "sponsor" ? "sponsor" : "exhibitor", step: "complete", utm: booking.tracking?.utm || {} });
+    notifyExpoAdmins({
+      kind: "expo_booking_paid",
+      path: "/expo-bookings",
+      refId: booking.reference,
+      title: booking.kind === "sponsor" ? "Expo sponsorship secured" : "Expo booth secured",
+      description: `${booking.company?.name} · ${booking.label} · ${money(booking.amount)} paid${booking.createdByAdmin ? " (marked paid by admin)" : " via Stripe"} · ${booking.reference}`,
+    });
+    const where = booking.boothId ? `<p><strong>Your location:</strong> ${booking.boothId}</p>` : "";
+    const html = `
+      <div style="font-family:Arial,sans-serif;max-width:560px">
+        <h2 style="color:#0EBE3C">You're confirmed for the BINS APP Expo!</h2>
+        <p>Hi ${escapeHtml(booking.company.contactName)},</p>
+        <p>Thank you — your payment was received and your booking is <strong>secured</strong>.</p>
+        <p><strong>Booking:</strong> ${escapeHtml(booking.label)}<br/>
+        <strong>Reference:</strong> ${booking.reference}<br/>
+        <strong>Amount paid:</strong> ${money(booking.amount)} (${booking.pricePhase === "standard" ? "standard" : "early-bird"} price)</p>
+        ${where}
+        <p><strong>Event:</strong> Saturday, March 6, 2027 · Dezerland Park, Orlando, FL</p>
+        <p>Our team will send exhibitor instructions (load-in times, display rules and badges) before the event.
+        ${booking.createdByAdmin ? "" : "Your Stripe receipt is sent separately."}</p>
+        <p>Questions? Reply to this email or call (407) 250-5860.</p>
+        <p>— BINS APP Expo Team</p>
+      </div>`;
+    await sendAdminEmailToUser(booking.company.email, `Expo booking confirmed — ${booking.reference}`, true, html).catch((err) =>
+      logger.warn("expo.confirmation_email_failed", { reference: booking.reference, err: err?.message }),
+    );
+  }
+
+  async sendCancellationNotice(booking, { paid = false } = {}) {
+    const html = `
+      <div style="font-family:Arial,sans-serif;max-width:560px">
+        <h2 style="color:#b91c1c">Your BINS APP Expo booking was cancelled</h2>
+        <p>Hi ${escapeHtml(booking.company.contactName)},</p>
+        <p>Your Expo booking has been cancelled and the reserved location is no longer held.</p>
+        <p><strong>Booking:</strong> ${escapeHtml(booking.label)}<br/>
+        <strong>Reference:</strong> ${escapeHtml(booking.reference)}<br/>
+        <strong>Company:</strong> ${escapeHtml(booking.company.name)}</p>
+        ${paid ? `<p>Your payment of <strong>${money(booking.amount)}</strong> is not automatically refunded by cancelling this booking. Please contact our team about a refund.</p>` : ""}
+        <p>If you believe this was a mistake or have questions, reply to this email or call (407) 250-5860.</p>
+        <p>— BINS APP Expo Team</p>
+      </div>`;
+    await sendAdminEmailToUser(
+      booking.company.email,
+      `Expo booking cancelled — ${booking.reference}`,
+      true,
+      html,
+      [],
+      true,
+    );
+  }
+
+  async sendBookingStatusNotice(booking, { subject, title, message }) {
+    const html = `
+      <div style="font-family:Arial,sans-serif;max-width:560px">
+        <h2>${escapeHtml(title)}</h2>
+        <p>Hi ${escapeHtml(booking.company.contactName)},</p>
+        <p>${message}</p>
+        <p><strong>Booking:</strong> ${escapeHtml(booking.label)}<br/>
+        <strong>Reference:</strong> ${escapeHtml(booking.reference)}<br/>
+        <strong>Amount:</strong> ${money(booking.amount)}</p>
+        <p>If you have questions, reply to this email or call (407) 250-5860.</p>
+        <p>— BINS APP Expo Team</p>
+      </div>`;
+    await sendAdminEmailToUser(booking.company.email, subject, true, html, [], true);
+  }
+
+  // ------------------------------------------------------------- admin
+  async adminList({ status = "all", kind = "all", search = "", page = 1, limit = 25 } = {}) {
+    await releaseExpiredHolds();
+    const q = {};
+    if (status !== "all") q.status = status;
+    if (kind !== "all") q.kind = kind;
+    const term = String(search || "").trim();
+    if (term) {
+      const rx = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      q.$or = [{ reference: rx }, { label: rx }, { boothId: rx }, { "company.name": rx }, { "company.email": rx }];
+    }
+    const p = Math.max(1, Number(page) || 1);
+    const l = Math.min(100, Math.max(1, Number(limit) || 25));
+    const [items, total, paidAgg, counts] = await Promise.all([
+      ExpoBooking.find(q).sort({ createdAt: -1 }).skip((p - 1) * l).limit(l).lean(),
+      ExpoBooking.countDocuments(q),
+      ExpoBooking.aggregate([{ $match: { status: "paid" } }, { $group: { _id: null, sum: { $sum: "$amount" }, n: { $sum: 1 } } }]),
+      ExpoBooking.aggregate([{ $group: { _id: "$status", n: { $sum: 1 } } }]),
+    ]);
+    const cfg = await getConfig();
+    return {
+      items,
+      total,
+      page: p,
+      limit: l,
+      revenue: paidAgg[0]?.sum || 0,
+      paidCount: paidAgg[0]?.n || 0,
+      counts: Object.fromEntries(counts.map((c) => [c._id, c.n])),
+      config: {
+        pricePhase: cfg.pricePhase,
+        effectivePhase: effectivePhase(cfg),
+        earlyBird: {
+          enabled: cfg.earlyBird?.enabled !== false,
+          endsAt: cfg.earlyBird?.endsAt || null,
+          headline: cfg.earlyBird?.headline || "",
+          subline: cfg.earlyBird?.subline || "",
+        },
+        prices: publicCatalog(effectivePhase(cfg), cfg),
+        checkoutEnabled: cfg.checkoutEnabled,
+        sponsorLimits: { gold: cfg.sponsorLimits?.gold ?? null, supporting: cfg.sponsorLimits?.supporting ?? null },
+      },
+    };
+  }
+
+  /**
+   * Admin reservation for a negotiated deal / corporate invoice. Takes the
+   * location (or sponsorship slot) off the market as "on hold" — it is NOT
+   * secured until the admin marks it paid.
+   */
+  async adminCreateBooking(input) {
+    const cfg = await getConfig();
+    const phase = effectivePhase(cfg); // early-bird deadline is enforced here too
+    let booth = null;
+    let sponsorKey = null;
+    let label;
+    let listPrice;
+    if (input.kind === "booth") {
+      booth = parseBoothId(input.boothId);
+      if (!booth) throw new BadRequestError("Unknown booth.");
+      label = `${booth.label} ${booth.id}`;
+      listPrice = priceFor(booth, phase);
+    } else {
+      sponsorKey = String(input.sponsorPackage || "");
+      const pkg = SPONSOR_PACKAGES[sponsorKey];
+      if (!pkg) throw new BadRequestError("Unknown sponsorship package.");
+      label = pkg.label;
+      listPrice = priceFor(pkg, phase);
+      if (pkg.boothCategory || input.boothId) {
+        booth = parseBoothId(input.boothId);
+        if (!booth || (pkg.boothCategory && booth.category !== pkg.boothCategory)) {
+          const c = BOOTH_CATEGORIES[pkg.boothCategory || "standard"];
+          throw new BadRequestError(`Pick the included ${c.label} (${c.prefix}1–${c.prefix}${c.count}).`);
+        }
+        label = `${pkg.label} + ${booth.label} ${booth.id}`;
+      }
+    }
+    const amount = input.amount != null ? Number(input.amount) : listPrice;
+    if (!(amount >= 0)) throw new BadRequestError("Enter the agreed amount.");
+
+    await releaseExpiredHolds();
+    const baseKeys = booth ? [`booth:${booth.id}`] : [];
+    const slots = sponsorSlots(sponsorKey, cfg);
+    if (!slots.length) throw new ConflictError(`${label} is sold out.`);
+    for (const slot of slots) {
+      try {
+        const b = await ExpoBooking.create({
+          reference: newReference(),
+          kind: input.kind,
+          sponsorPackage: sponsorKey,
+          boothId: booth?.id || null,
+          boothCategory: booth?.category || null,
+          label,
+          inventoryKeys: slot ? [...baseKeys, slot] : baseKeys,
+          active: true,
+          status: "invoiced",
+          pricePhase: phase,
+          amount,
+          createdByAdmin: true,
+          paymentMethodType: "offline",
+          invoiceNumber: input.invoiceNumber || "",
+          company: {
+            name: input.companyName,
+            contactName: input.contactName,
+            email: input.email,
+            phone: input.phone || "",
+            website: input.website || "",
+            industry: input.industry || "",
+            notes: input.notes || "",
+          },
+          showPublicly: Boolean(input.showPublicly),
+          adminNotes: input.adminNotes || "",
+          tracking: { source: "admin" },
+        });
+        await this.sendBookingStatusNotice(b, {
+          subject: `Expo booking reserved — payment pending — ${b.reference}`,
+          title: "Your Expo booking is reserved, payment pending",
+          message: `We’ve reserved this location while payment is arranged. It is not confirmed or secured until payment is received. Please follow the payment instructions from our team${b.invoiceNumber ? ` for invoice ${escapeHtml(b.invoiceNumber)}` : ""}.`,
+        }).catch((err) =>
+          logger.warn("expo.invoice_email_failed", { reference: b.reference, err: err?.message }),
+        );
+        return b.toObject();
+      } catch (err) {
+        if (err?.code !== DUPLICATE_KEY) throw err;
+      }
+    }
+    throw new ConflictError(booth ? `${booth.id} is already held or secured.` : `${label} is no longer available.`);
+  }
+
+  async adminUpdate(id, { publicApproved, adminNotes, cancel, markPaid, invoiceNumber } = {}) {
+    const booking = await ExpoBooking.findById(id);
+    if (!booking) throw new NotFoundError("Booking not found.");
+    if (typeof publicApproved === "boolean") booking.publicApproved = publicApproved;
+    if (typeof adminNotes === "string") booking.adminNotes = adminNotes;
+    if (typeof invoiceNumber === "string") booking.invoiceNumber = invoiceNumber;
+    if (markPaid) {
+      // Offline payment verified by admin (invoice / bank transfer / check).
+      if (booking.status !== "invoiced") throw new BadRequestError("Only admin reservations (invoiced) can be marked paid here.");
+      booking.status = "paid";
+      booking.paidAt = new Date();
+      await booking.save();
+      await this.sendConfirmation(booking);
+      return (await ExpoBooking.findById(id).lean());
+    }
+    if (cancel) {
+      const alreadyCancelled = booking.status === "cancelled";
+      const wasPaid = booking.status === "paid" || booking.status === "needs_review";
+      if (booking.status === "hold" && booking.stripeSessionId) {
+        await stripe.checkout.sessions.expire(booking.stripeSessionId).catch(() => {});
+      }
+      // Paid bookings: refund in Stripe separately; this frees the location.
+      booking.status = "cancelled";
+      booking.active = false;
+      await booking.save();
+      if (!alreadyCancelled) {
+        await this.sendCancellationNotice(booking, { paid: wasPaid }).catch((err) =>
+          logger.warn("expo.cancellation_email_failed", { reference: booking.reference, err: err?.message }),
+        );
+      }
+      return booking.toObject();
+    }
+    await booking.save();
+    return booking.toObject();
+  }
+
+  async adminSetConfig({ pricePhase, checkoutEnabled, sponsorLimits, earlyBird } = {}) {
+    const set = {};
+    if (earlyBird) {
+      if (typeof earlyBird.enabled === "boolean") {
+        set["earlyBird.enabled"] = earlyBird.enabled;
+        if (earlyBird.enabled) set.pricePhase = "early_bird"; // the toggle is now the only switch
+      }
+      if (earlyBird.endsAt !== undefined) set["earlyBird.endsAt"] = earlyBird.endsAt ? new Date(earlyBird.endsAt) : null;
+      if (typeof earlyBird.headline === "string") set["earlyBird.headline"] = earlyBird.headline;
+      if (typeof earlyBird.subline === "string") set["earlyBird.subline"] = earlyBird.subline;
+    }
+    if (pricePhase) set.pricePhase = pricePhase;
+    if (typeof checkoutEnabled === "boolean") set.checkoutEnabled = checkoutEnabled;
+    for (const k of ["gold", "supporting"]) {
+      if (sponsorLimits && sponsorLimits[k] !== undefined) set[`sponsorLimits.${k}`] = sponsorLimits[k];
+    }
+    await ExpoConfig.updateOne({ key: "default" }, { $set: set }, { upsert: true });
+    return getConfig();
+  }
+}
+
+/**
+ * Inventory slots for a sponsorship: "sponsor:gold#1".."#N" when it has a
+ * limit (the unique index then stops overselling), [null] when unlimited,
+ * [] when the limit is 0.
+ */
+function sponsorSlots(sponsorKey, cfg) {
+  if (!sponsorKey) return [null];
+  const limit = sponsorLimit(sponsorKey, cfg);
+  if (limit == null) return [null];
+  return Array.from({ length: limit }, (_, i) => `sponsor:${sponsorKey}#${i + 1}`);
+}
+
+function escapeHtml(v) {
+  return String(v || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+export { releaseExpiredHolds };
+export default new ExpoService();

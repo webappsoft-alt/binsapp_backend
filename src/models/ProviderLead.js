@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import mongoose from "mongoose";
 
 const providerLeadSchema = new mongoose.Schema(
@@ -96,7 +97,16 @@ const providerLeadSchema = new mongoose.Schema(
       providerNotes: { type: String, default: "" },
       sentAt: { type: Date, default: null },
       respondedAt: { type: Date, default: null },
+      // Stripe PaymentIntent the customer pays with when accepting.
+      paymentIntentId: { type: String, default: null },
     },
+    /**
+     * Secret for the private estimate link sent by SMS
+     * (/bins-providers/estimate/:id?t=...). Never returned by default.
+     */
+    accessToken: { type: String, default: null, select: false, index: true },
+    /** Set while an accept + payment is in progress (stops double accepts). */
+    acceptLockAt: { type: Date, default: null },
     order: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Order",
@@ -124,6 +134,9 @@ const providerLeadSchema = new mongoose.Schema(
 );
 
 providerLeadSchema.pre("save", async function (next) {
+  if (this.isNew && !this.accessToken) {
+    this.accessToken = crypto.randomBytes(24).toString("base64url");
+  }
   if (!this.leadNumber) {
     const randomSuffix = Math.floor(100000 + Math.random() * 900000);
     this.leadNumber = `LEAD-${randomSuffix}`;

@@ -7,6 +7,7 @@ import {
   submitEstimateController,
   acceptEstimateController,
   declineEstimateController,
+  estimatePaymentController,
   createManualProviderLeadController,
 } from "./controller.js";
 import { authenticate, optionalAuthenticate } from "../../middlewares/auth.js";
@@ -30,7 +31,7 @@ router.get("/provider", authenticate, getProviderLeadsController);
  * Customer: Get leads requested by customer
  * GET /api/provider-leads/customer
  */
-router.get("/customer", optionalAuthenticate, getCustomerLeadsController);
+router.get("/customer", authenticate, getCustomerLeadsController);
 
 /**
  * Get lead details by ID or leadNumber
@@ -48,6 +49,7 @@ router.post("/:id/estimate", authenticate, submitEstimateController);
  * Customer: Accept estimate -> Creates Order assigned EXCLUSIVELY to this provider
  * POST /api/provider-leads/:id/accept-estimate
  */
+router.post("/:id/estimate-payment", optionalAuthenticate, estimatePaymentController);
 router.post("/:id/accept-estimate", optionalAuthenticate, acceptEstimateController);
 
 /**

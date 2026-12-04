@@ -4172,8 +4172,8 @@ class OrderService {
           sendAdminEmailToUser(
             cleanEmail,
             `Your BINS Customer Account with ${providerTitle}`,
-            html,
-            "Customer Account Registration"
+            true,
+            html
           ).catch((mailErr) => logger.warn("createRenterCustomer Email notification failed:", mailErr));
         }
       }

@@ -159,6 +159,8 @@ export const sendAdminEmailToUser = async (
   subject,
   html,
   description,
+  inlineAttachments = [],
+  awaitDelivery = false,
 ) => {
   // Create a Nodemailer transporter object
   const htmlTemplate = applyTemplateOverride(
@@ -190,17 +192,28 @@ export const sendAdminEmailToUser = async (
     to: email, // Replace with the recipient's email address
     subject: subject,
     html: html ? description : htmlTemplate,
-    attachments: html ? [] : attachments,
+    attachments: html ? inlineAttachments : attachments,
   };
 
-  // Send the email
-  transporter.sendMail(mailOptions, (error, info) => {
-    if (error) {
-      logger.error("Error sending email: ", error);
-    } else {
-      logger.info("Email sent: " + info.response);
-    }
-  });
+  if (!awaitDelivery) {
+    transporter.sendMail(mailOptions, (error, info) => {
+      if (error) {
+        logger.error("Error sending email: ", error);
+      } else {
+        logger.info("Email sent: " + info.response);
+      }
+    });
+    return;
+  }
+
+  try {
+    const info = await transporter.sendMail(mailOptions);
+    logger.info("Email sent: " + info.response);
+    return info;
+  } catch (error) {
+    logger.error("Error sending email: ", error);
+    throw error;
+  }
 };
 
 export const orderCompletedEmailHtml = ({ orderId, address, price, name, phone, rentee, link }) =>

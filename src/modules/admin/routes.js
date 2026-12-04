@@ -1,5 +1,6 @@
 import {
   adminLogin,
+  adminLoginStatus,
   adminDashboard,
   adminDeleteUser,
   adminUpdateUser,
@@ -41,11 +42,13 @@ import {
   upsertJunkRemovalConfig,
 } from "./junkRemovalConfig.controller.js";
 import { Router } from "express";
+import rateLimit from "express-rate-limit";
 import { authenticate, admin } from "../../middlewares/auth.js";
 import { getSidebarCounts, getDashboardSummary } from "./sidebarCounts.js";
 import { validate } from "../../middlewares/validate.js";
 import {
   loginSchema,
+  loginStatusSchema,
   updateSchema,
   sendEmailSchema,
   updateServiceStatusSchema,
@@ -148,6 +151,43 @@ const router = Router();
  *       404:
  *         $ref: '#/components/responses/NotFoundError'
  */
+const adminLoginStatusLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: { success: false, message: "Too many requests. Please slow down." },
+});
+
+/**
+ * @swagger
+ * /api/admin/login-status:
+ *   post:
+ *     summary: Check whether an admin email is temporarily locked after wrong passwords
+ *     tags: [Admin]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [email]
+ *             properties:
+ *               email:
+ *                 type: string
+ *                 format: email
+ *                 example: admin@gmail.com
+ *     responses:
+ *       200:
+ *         description: Lock status
+ */
+router.post(
+  "/login-status",
+  adminLoginStatusLimiter,
+  validate(loginStatusSchema),
+  adminLoginStatus,
+);
+
 router.post("/login", validate(loginSchema), adminLogin);
 
 router.use([authenticate, admin]);

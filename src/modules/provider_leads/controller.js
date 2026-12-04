@@ -1,4 +1,5 @@
 import providerLeadsService from "./service.js";
+import { accessContext } from "./access.js";
 
 /**
  * Public/Customer endpoint: Submit a direct lead for a specific provider
@@ -84,7 +85,9 @@ export const getProviderLeadsController = async (req, res, next) => {
 export const getCustomerLeadsController = async (req, res, next) => {
   try {
     const customerId = req.user?._id;
-    const email = req.query.email || req.user?.email;
+    // Only your own leads. An admin may look up another customer by email.
+    const isAdmin = ["admin", "superadmin"].includes(req.user?.role);
+    const email = (isAdmin && req.query.email) || req.user?.email;
 
     // Opt-in server pagination (commercial portal table). Without `page`
     // the legacy full-list response shape is returned unchanged.
@@ -144,7 +147,7 @@ export const getCustomerLeadsController = async (req, res, next) => {
 export const getLeadByIdController = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const lead = await providerLeadsService.getLeadById(id);
+    const lead = await providerLeadsService.getLeadById(id, accessContext(req));
 
     res.status(200).json({
       success: true,
@@ -207,12 +210,9 @@ export const submitEstimateController = async (req, res, next) => {
 export const acceptEstimateController = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const customerId = req.user?._id || null;
-    const { customerEmail } = req.body;
-
     const result = await providerLeadsService.acceptEstimate(id, {
-      customerId,
-      customerEmail,
+      ...accessContext(req),
+      paymentIntentId: req.body?.paymentIntentId || null,
     });
 
     res.status(200).json({
@@ -234,7 +234,7 @@ export const declineEstimateController = async (req, res, next) => {
     const { id } = req.params;
     const { reason } = req.body;
 
-    const lead = await providerLeadsService.declineEstimate(id, reason);
+    const lead = await providerLeadsService.declineEstimate(id, reason, accessContext(req));
 
     res.status(200).json({
       success: true,
@@ -292,6 +292,19 @@ export const createManualProviderLeadController = async (req, res, next) => {
       message: "Lead created successfully.",
       data: lead,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Customer starts paying for an estimate (card authorization).
+ * POST /api/provider-leads/:id/estimate-payment
+ */
+export const estimatePaymentController = async (req, res, next) => {
+  try {
+    const data = await providerLeadsService.createEstimatePayment(req.params.id, accessContext(req));
+    res.status(200).json({ success: true, message: "Payment ready", data });
   } catch (error) {
     next(error);
   }

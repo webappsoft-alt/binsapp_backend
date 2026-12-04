@@ -12,7 +12,45 @@ import Notification from "../../models/Notification.js";
 import OrderTimeline from "../../models/OrderTimeline.js";
 import { sendNotification } from "../../utils/notifications.js";
 import { io, connectedUsers } from "../../socket/socket.js";
-import { NotFoundError, BadRequestError, ForbiddenError } from "../../utils/apiError.js";
+import { NotFoundError, BadRequestError, ForbiddenError, ConflictError } from "../../utils/apiError.js";
+import { stripeClient as stripe, captureHold, releaseHold } from "../../utils/paymentHold.js";
+import { placeOverageHold, cancelPlacedHold, quoteHold } from "../../utils/overageHold.js";
+import {
+  assertLeadAccess,
+  findLeadForAccess,
+  ensureLeadAccessToken,
+} from "./access.js";
+
+// A customer has this long to finish paying before another accept can start.
+const ACCEPT_LOCK_MS = 2 * 60 * 1000;
+const LEAD_POPULATE = [
+  ["provider", "name comp_name profilePicture rating total_reviews phone email address city"],
+  ["customer", "name email phone profilePicture"],
+  ["order", "orderNumber status total_price start_date end_date to_id source user"],
+];
+const estimateCents = (lead) => Math.round(Number(lead?.estimate?.estimatedPrice || 0) * 100);
+
+/** A sent estimate past its "valid until" date can't be paid or accepted. */
+export function isEstimateExpired(lead, now = new Date()) {
+  const until = lead?.estimate?.validUntil;
+  return lead?.status === "estimate_sent" && Boolean(until) && new Date(until) < now;
+}
+
+const expiredMessage = (lead) =>
+  `This estimate expired on ${new Date(lead.estimate.validUntil).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  })}. Ask the owner to send a new price.`;
+
+/** Add `estimateExpired` to leads returned to the apps. */
+function withExpiry(list) {
+  const now = new Date();
+  return (list || []).map((l) => {
+    const obj = l?.toObject ? l.toObject() : l;
+    return { ...obj, estimateExpired: isEstimateExpired(obj, now) };
+  });
+}
 import logger from "../../config/logger.js";
 import { sendSMS } from "../../utils/sendSMS.js";
 import config from "../../config/env.js";
@@ -301,7 +339,7 @@ class ProviderLeadsService {
     });
 
     return {
-      leads: await attachRepeats(leads),
+      leads: withExpiry(await attachRepeats(leads)),
       pagination: {
         total,
         page: Number(page),
@@ -333,7 +371,7 @@ class ProviderLeadsService {
       .populate("order", "status total_price start_date end_date")
       .sort({ createdAt: -1 });
 
-    return leads;
+    return withExpiry(leads);
   }
 
   /**
@@ -400,33 +438,21 @@ class ProviderLeadsService {
       converted: (by.converted || 0) + (by.estimate_accepted || 0),
       declined: (by.declined || 0) + (by.cancelled || 0),
     };
-    return { leads: await attachRepeats(leads), total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) || 1, counts };
+    return { leads: withExpiry(await attachRepeats(leads)), total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) || 1, counts };
   }
 
   /**
    * Fetch single lead details
    */
-  async getLeadById(leadId) {
-    let lead = null;
-    if (mongoose.Types.ObjectId.isValid(leadId)) {
-      lead = await ProviderLead.findById(leadId)
-        .populate("provider", "name comp_name profilePicture rating total_reviews phone email address city")
-        .populate("customer", "name email phone profilePicture")
-        .populate("order", "orderNumber status total_price start_date end_date to_id source user");
-    }
-
-    if (!lead) {
-      lead = await ProviderLead.findOne({ leadNumber: leadId })
-        .populate("provider", "name comp_name profilePicture rating total_reviews phone email address city")
-        .populate("customer", "name email phone profilePicture")
-        .populate("order", "orderNumber status total_price start_date end_date to_id source user");
-    }
-
-    if (!lead) {
-      throw new NotFoundError("Lead record not found.");
-    }
+  async getLeadById(leadId, ctx = {}) {
+    const lead = await findLeadForAccess(leadId, LEAD_POPULATE);
+    // Only the customer, the owner, an admin or someone with the private
+    // SMS link may see a lead (it holds the customer's contact details).
+    assertLeadAccess(lead, ctx);
 
     const leadObj = lead.toObject ? lead.toObject() : lead;
+    delete leadObj.accessToken;
+    leadObj.estimateExpired = isEstimateExpired(leadObj);
     if (leadObj.provider) {
       leadObj.provider.displayName =
         leadObj.provider.comp_name?.trim() ||
@@ -463,8 +489,20 @@ class ProviderLeadsService {
       throw new ForbiddenError("You are not authorized to quote this lead.");
     }
 
+    // Re-sending is how an owner renews an expired price, but a booked or
+    // cancelled lead can't be quoted again (that could create a second order).
+    if (["converted", "cancelled"].includes(lead.status) || lead.acceptLockAt) {
+      throw new BadRequestError(`This lead is already ${lead.status} and can't get a new estimate.`);
+    }
+
     if (!estimatedPrice || Number(estimatedPrice) <= 0) {
       throw new BadRequestError("Valid estimated price is required.");
+    }
+
+    // Release any card authorization the customer made for the old price.
+    const oldPaymentId = lead.estimate?.paymentIntentId;
+    if (oldPaymentId) {
+      await releaseHold(oldPaymentId).catch(() => {});
     }
 
     const validUntilDate = new Date();
@@ -572,7 +610,10 @@ class ProviderLeadsService {
           lead.customerInfo?.phone || customerUser?.phone || "";
 
         if (customerPhone) {
-          const estimateLink = `${frontendBase}/bins-providers/estimate/${lead._id}`;
+          const linkToken = await ensureLeadAccessToken(lead._id);
+          const estimateLink = `${frontendBase}/bins-providers/estimate/${lead._id}${
+            linkToken ? `?t=${encodeURIComponent(linkToken)}` : ""
+          }`;
           const estimateSmsBody = `BINS APP: ${providerName} sent you an estimate of $${lead.estimate.estimatedPrice} for your ${lead.dumpsterSize} Yard ${lead.serviceType || 'dumpster'} request (${lead.estimate.rentalDays} days rental). Review & accept your quote here: ${estimateLink}`;
 
           await sendSMS({
@@ -594,47 +635,150 @@ class ProviderLeadsService {
     return lead;
   }
 
-  /**
-   * Customer accepts estimate -> Creates Order assigned EXCLUSIVELY to this provider!
-   */
-  async acceptEstimate(leadId, { customerId = null, customerEmail = null } = {}) {
-    const lead = await ProviderLead.findById(leadId).populate("provider");
-    if (!lead) {
-      throw new NotFoundError("Lead record not found.");
+  /** The customer account an estimate is billed to (created if needed). */
+  async resolveEstimateCustomer(lead, user) {
+    if (user?._id && !["admin", "superadmin"].includes(user.role)) {
+      const leadEmail = String(lead.customerInfo?.email || "").trim().toLowerCase();
+      const isLeadCustomer =
+        (lead.customer && String(lead.customer._id || lead.customer) === String(user._id)) ||
+        (leadEmail && String(user.email || "").trim().toLowerCase() === leadEmail);
+      if (isLeadCustomer) return User.findById(user._id);
     }
+    if (lead.customer) {
+      const existing = await User.findById(lead.customer._id || lead.customer);
+      if (existing) return existing;
+    }
+    const email = String(lead.customerInfo?.email || "").trim().toLowerCase();
+    if (!email) throw new BadRequestError("Customer account is required to pay for this estimate.");
+    let found = await User.findOne({ email });
+    if (!found) {
+      found = await User.create({
+        name: lead.customerInfo.name,
+        email,
+        phone: lead.customerInfo.phone || "",
+        address: lead.customerInfo.address || lead.customerInfo.city || "",
+        role: "rentee",
+        type: "rentee",
+        status: "online",
+      });
+    }
+    return found;
+  }
+
+  /**
+   * Step 1 of accepting: create (or reuse) the card payment for the estimate.
+   * The amount always comes from the saved estimate, never from the browser.
+   * It is an authorization only — captured in acceptEstimate once the
+   * overage hold is in place.
+   */
+  async createEstimatePayment(leadId, ctx = {}) {
+    const lead = await findLeadForAccess(leadId);
+    assertLeadAccess(lead, ctx, ["customer", "link"]);
+
+    if (lead.status !== "estimate_sent") {
+      throw new BadRequestError("This estimate can no longer be accepted.");
+    }
+    if (isEstimateExpired(lead)) {
+      throw new BadRequestError(expiredMessage(lead));
+    }
+    const amount = estimateCents(lead);
+    if (!(amount > 0)) {
+      throw new BadRequestError("This lead does not have a valid estimate to accept.");
+    }
+
+    // Reuse an unfinished payment for this estimate instead of making a new one.
+    const prevId = lead.estimate?.paymentIntentId;
+    if (prevId) {
+      try {
+        const prev = await stripe.paymentIntents.retrieve(prevId);
+        if (prev.amount === amount && prev.metadata?.leadId === String(lead._id)) {
+          if (prev.status === "requires_capture") {
+            return { alreadyAuthorized: true, paymentIntentId: prev.id, amount: amount / 100 };
+          }
+          if (["requires_payment_method", "requires_confirmation", "requires_action"].includes(prev.status)) {
+            return { clientSecret: prev.client_secret, paymentIntentId: prev.id, amount: amount / 100 };
+          }
+        } else if (prev.status !== "canceled" && prev.status !== "succeeded") {
+          // Estimate changed since — drop the stale payment.
+          await stripe.paymentIntents.cancel(prev.id).catch(() => {});
+        }
+      } catch (err) {
+        logger.warn("Could not reuse estimate payment", { leadId: String(lead._id), err: err.message });
+      }
+    }
+
+    const customer = await this.resolveEstimateCustomer(lead, ctx.user);
+    if (!customer.cus_id) {
+      const stripeCustomer = await stripe.customers.create({
+        email: customer.email || undefined,
+        name: customer.name || undefined,
+        metadata: { userId: String(customer._id) },
+      });
+      customer.cus_id = stripeCustomer.id;
+      await customer.save();
+    }
+
+    const pi = await stripe.paymentIntents.create({
+      amount,
+      currency: "usd",
+      customer: customer.cus_id,
+      // Saved for the overage hold / any overage charge after the job.
+      setup_future_usage: "off_session",
+      // Card only: the overage hold placed at accept is a card authorization.
+      payment_method_types: ["card"],
+      capture_method: "manual",
+      description: `Estimate ${lead.leadNumber}`,
+      metadata: {
+        flow: "estimate_accept",
+        leadId: String(lead._id),
+        leadNumber: lead.leadNumber || "",
+        userId: String(customer._id),
+        base_price: (amount / 100).toFixed(2),
+      },
+    });
+
+    await ProviderLead.updateOne(
+      { _id: lead._id },
+      { $set: { "estimate.paymentIntentId": pi.id, ...(lead.customer ? {} : { customer: customer._id }) } },
+    );
+
+    return { clientSecret: pi.client_secret, paymentIntentId: pi.id, amount: amount / 100 };
+  }
+
+  /**
+   * Step 2: customer accepts a PAID estimate -> order assigned to this owner.
+   * Same money flow as a normal card order at owner accept: overage hold
+   * first, then the rental is captured; the owner is paid at completion.
+   */
+  async acceptEstimate(leadId, { user = null, token = null, paymentIntentId = null } = {}) {
+    const lead = await findLeadForAccess(leadId, [["provider"]]);
+    assertLeadAccess(lead, { user, token }, ["customer", "link"]);
 
     if (lead.status !== "estimate_sent") {
       throw new BadRequestError(`Cannot accept estimate in status '${lead.status}'. Estimate must be in 'estimate_sent'.`);
     }
-
     if (!lead.estimate?.estimatedPrice) {
       throw new BadRequestError("This lead does not have a valid estimate to accept.");
     }
-
-    // Verify customer or resolve user account
-    let orderUserId = customerId || lead.customer;
-    if (!orderUserId && (customerEmail || lead.customerInfo?.email)) {
-      const emailToMatch = (customerEmail || lead.customerInfo.email).trim().toLowerCase();
-      let user = await User.findOne({ email: emailToMatch });
-      if (!user) {
-        // Create customer user profile
-        user = new User({
-          name: lead.customerInfo.name,
-          email: emailToMatch,
-          phone: lead.customerInfo.phone || "",
-          address: lead.customerInfo.address || lead.customerInfo.city || "",
-          role: "rentee",
-          type: "rentee",
-          status: "active",
-        });
-        await user.save();
-      }
-      orderUserId = user._id;
-      lead.customer = user._id;
+    if (isEstimateExpired(lead)) {
+      if (paymentIntentId) await releaseHold(paymentIntentId).catch(() => {});
+      throw new BadRequestError(expiredMessage(lead));
+    }
+    if (!paymentIntentId) {
+      throw new BadRequestError("Please pay for the estimate to accept it.");
     }
 
-    if (!orderUserId) {
-      throw new BadRequestError("Customer account is required to generate the order.");
+    // One accept at a time per lead.
+    const locked = await ProviderLead.findOneAndUpdate(
+      {
+        _id: lead._id,
+        status: "estimate_sent",
+        $or: [{ acceptLockAt: null }, { acceptLockAt: { $lt: new Date(Date.now() - ACCEPT_LOCK_MS) } }],
+      },
+      { $set: { acceptLockAt: new Date() } },
+    );
+    if (!locked) {
+      throw new ConflictError("This estimate is already being accepted. Please wait a moment.");
     }
 
     const providerId = lead.provider._id || lead.provider;
@@ -642,39 +786,119 @@ class ProviderLeadsService {
     const rentalDays = lead.estimate.rentalDays || lead.numDays || 3;
     const endDate = new Date(startDate.getTime() + rentalDays * 86400000);
     const orderTotal = lead.estimate.estimatedPrice;
-
     const orderNumber = generateOTP(5, { alphabet: true, numeric: true });
+    let newOrder;
 
-    // Create the Order EXCLUSIVELY assigned to this provider with accepted status!
-    const newOrder = new Order({
-      user: orderUserId,
-      to_id: providerId, // Directly assigned to this provider!
-      userIds: [providerId], // ONLY this provider receives it!
-      accepted_by: [providerId], // Marked as accepted by this provider
-      orderNumber,
-      source: "direct_lead", // Marks that this order originated from direct profile lead!
-      leadId: lead._id,
-      leadNumber: lead.leadNumber,
-      service_type: lead.serviceType || "Dumbster",
-      dumbster: lead.dumpster || undefined,
-      start_date: startDate,
-      end_date: endDate,
-      num_days: rentalDays,
-      price: orderTotal,
-      amount: orderTotal,
-      total_price: orderTotal,
-      address: lead.customerInfo.address || `${lead.customerInfo.city}, ${lead.customerInfo.state}` || "Service Territory",
-      location: lead.customerInfo.coordinates && lead.customerInfo.coordinates.length >= 2
-        ? { type: "Point", coordinates: lead.customerInfo.coordinates }
-        : undefined,
-      placementNote: lead.placementNotes || "",
-      driveaway: lead.drivewayProtection !== false,
-      status: "accepted", // Immediately active for provider and customer!
-      payment_type: "stripe",
-      paymentId: `EST_ACCEPT_${lead.leadNumber}_${Date.now()}`,
-    });
+    try {
+      // The payment must be the one made for THIS estimate, for the full amount.
+      let pi;
+      try {
+        pi = await stripe.paymentIntents.retrieve(paymentIntentId);
+      } catch {
+        throw new BadRequestError("Payment not found. Please pay again.");
+      }
+      if (
+        pi.metadata?.flow !== "estimate_accept" ||
+        pi.metadata?.leadId !== String(lead._id) ||
+        pi.amount !== estimateCents(lead)
+      ) {
+        throw new BadRequestError("This payment does not match the estimate. Please pay again.");
+      }
+      if (pi.status === "succeeded") {
+        if (await Order.exists({ paymentId: pi.id })) {
+          throw new ConflictError("This payment was already used for an order.");
+        }
+      } else if (pi.status !== "requires_capture") {
+        throw new BadRequestError("Your card payment is not complete yet. Please pay again.");
+      }
+      const orderUserId = pi.metadata.userId;
+      if (!orderUserId) throw new BadRequestError("Payment is missing the customer. Please pay again.");
 
-    await newOrder.save();
+      let holdQuote = null;
+      if ((lead.serviceType || "Dumbster") === "Dumbster") {
+        try {
+          holdQuote = await quoteHold({ size: lead.dumpsterSize, category: lead.projectType });
+        } catch (quoteErr) {
+          logger.warn("Estimate overage hold quote failed", quoteErr);
+        }
+      }
+
+      // Create the Order EXCLUSIVELY assigned to this provider with accepted status!
+      newOrder = new Order({
+        user: orderUserId,
+        to_id: providerId, // Directly assigned to this provider!
+        userIds: [providerId], // ONLY this provider receives it!
+        accepted_by: [providerId], // Marked as accepted by this provider
+        orderNumber,
+        source: "direct_lead", // Marks that this order originated from direct profile lead!
+        leadId: lead._id,
+        leadNumber: lead.leadNumber,
+        service_type: lead.serviceType || "Dumbster",
+        dumbster: lead.dumpster || undefined,
+        start_date: startDate,
+        end_date: endDate,
+        num_days: rentalDays,
+        price: orderTotal,
+        amount: orderTotal,
+        total_price: orderTotal,
+        address: lead.customerInfo.address || `${lead.customerInfo.city}, ${lead.customerInfo.state}` || "Service Territory",
+        location: lead.customerInfo.coordinates && lead.customerInfo.coordinates.length >= 2
+          ? { type: "Point", coordinates: lead.customerInfo.coordinates }
+          : undefined,
+        placementNote: lead.placementNotes || "",
+        driveaway: lead.drivewayProtection !== false,
+        status: "accepted", // Immediately active for provider and customer!
+        payment_type: "stripe",
+        paymentId: pi.id,
+        // What the customer agreed to in the estimate (used when the job is
+        // weighed and completed).
+        includedTons: Number(lead.estimate.includedTons) || 0,
+        overagePerTon: Number(lead.estimate.overagePerTon) || 0,
+        overageEnforced: Number(lead.estimate.overagePerTon) > 0,
+        metadata: {
+          ...(holdQuote ? { overageHoldQuote: holdQuote } : {}),
+          estimateTerms: {
+            leadNumber: lead.leadNumber,
+            estimatedPrice: Number(lead.estimate.estimatedPrice) || 0,
+            includedTons: Number(lead.estimate.includedTons) || 0,
+            overagePerTon: Number(lead.estimate.overagePerTon) || 0,
+            extraDayPrice: Number(lead.estimate.extraDayPrice) || 0,
+            deliveryFee: Number(lead.estimate.deliveryFee) || 0,
+            rentalDays,
+            validUntil: lead.estimate.validUntil || null,
+          },
+        },
+      });
+
+      // Mandatory overage hold first; if it fails, nothing is charged.
+      const holdResult = await placeOverageHold(newOrder);
+      if (!holdResult.success) {
+        await releaseHold(pi.id);
+        await ProviderLead.updateOne({ _id: lead._id }, { $set: { "estimate.paymentIntentId": null } });
+        throw new BadRequestError(
+          "Your card could not be authorized for the temporary overage hold, so nothing was charged. Please try another card.",
+        );
+      }
+      const captureResult = await captureHold(pi.id);
+      if (!captureResult.success && !captureResult.alreadyCaptured) {
+        if (holdResult.hold) await cancelPlacedHold(holdResult.hold);
+        await releaseHold(pi.id);
+        await ProviderLead.updateOne({ _id: lead._id }, { $set: { "estimate.paymentIntentId": null } });
+        throw new BadRequestError("Your card could not be charged. Please try another card.");
+      }
+
+      newOrder.metadata = {
+        ...(newOrder.metadata || {}),
+        paymentHoldStatus: "captured",
+        capturedAt: new Date(),
+      };
+      if (holdResult.hold) newOrder.overageHold = holdResult.hold;
+      await newOrder.save();
+    } finally {
+      await ProviderLead.updateOne({ _id: lead._id }, { $set: { acceptLockAt: null } });
+    }
+    const orderUserId = newOrder.user;
+    if (!lead.customer) lead.customer = orderUserId;
 
     // Increment provider order statistics
     try {
@@ -854,10 +1078,11 @@ class ProviderLeadsService {
   /**
    * Customer declines estimate
    */
-  async declineEstimate(leadId, reason = "") {
-    const lead = await ProviderLead.findById(leadId);
-    if (!lead) {
-      throw new NotFoundError("Lead record not found.");
+  async declineEstimate(leadId, reason = "", ctx = {}) {
+    const lead = await findLeadForAccess(leadId);
+    assertLeadAccess(lead, ctx, ["customer", "link"]);
+    if (!["pending", "estimate_sent"].includes(lead.status) || lead.acceptLockAt) {
+      throw new BadRequestError(`Cannot decline an estimate in status '${lead.status}'.`);
     }
 
     lead.status = "declined";
@@ -1082,7 +1307,7 @@ class ProviderLeadsService {
               <p><a href="${loginUrl}" style="background: #059669; color: #fff; padding: 10px 20px; border-radius: 6px; text-decoration: none; font-weight: bold; display: inline-block;">Log In To Customer Portal</a></p>
             </div>
           `;
-          sendAdminEmailToUser(cleanEmail, `New Account Created by ${providerTitle}`, html).catch((err) =>
+          sendAdminEmailToUser(cleanEmail, `New Account Created by ${providerTitle}`, true, html).catch((err) =>
             logger.warn("Manual lead customer email failed:", err)
           );
         }

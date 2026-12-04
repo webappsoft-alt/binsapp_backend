@@ -159,6 +159,14 @@ export async function processStripeWebhookEvent(event) {
       return handlePaymentIntentCanceled(event);
     case "payment_intent.payment_failed":
       return handlePaymentIntentFailed(event);
+    // Expo booth / sponsorship checkout (Stripe Checkout sessions).
+    case "checkout.session.completed":
+    case "checkout.session.async_payment_succeeded":
+    case "checkout.session.async_payment_failed":
+    case "checkout.session.expired": {
+      const { default: expoService } = await import("../expo/service.js");
+      return expoService.handleStripeEvent(event);
+    }
     default:
       return { handled: false, reason: "unhandled_event_type" };
   }

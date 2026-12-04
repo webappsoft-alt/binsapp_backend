@@ -6,7 +6,7 @@ import {
 } from "../../utils/equipmentCounts.js";
 import Company from "../../models/Company.js";
 import adminService from "./service.js";
-import { getLoginContext } from "../../utils/loginSecurity.js";
+import { getLoginContext, getLoginStatusByAdminEmail } from "../../utils/loginSecurity.js";
 export async function adminLogin(req, res, next) {
   try {
     const { email, password } = req.body;
@@ -16,6 +16,23 @@ export async function adminLogin(req, res, next) {
       success: true,
       message: "Admin logged in successfully",
       data: user,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function adminLoginStatus(req, res, next) {
+  try {
+    const status = await getLoginStatusByAdminEmail(req.body?.email);
+    const payload = { ...status };
+    if (status.locked) {
+      const minutes = Math.max(1, Math.ceil(status.retryAfterSec / 60));
+      payload.message = `Too many wrong attempts. Please try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`;
+    }
+    res.status(200).json({
+      success: true,
+      ...payload,
     });
   } catch (error) {
     next(error);

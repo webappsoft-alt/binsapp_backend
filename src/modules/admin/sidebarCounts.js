@@ -13,6 +13,8 @@ import jwt from "jsonwebtoken";
 import config from "../../config/env.js";
 import User from "../../models/User.js";
 import logger from "../../config/logger.js";
+import ExpoRegistration from "../../models/ExpoRegistration.js";
+import ExpoBooking from "../../models/ExpoBooking.js";
 
 const INTERNAL_UA = "bins-admin-sidebar-counts/1.0";
 const BROADCAST_DEBOUNCE_MS = 1500;
@@ -85,6 +87,7 @@ export async function collectSidebarCounts(authHeader, adminId) {
     getJson(`/admin/admin-manual-review-requests?page=1&limit=1`, authHeader),
     getJson(`/admin/get-dashboard-users-stats?type=renter`, authHeader),
   ]);
+  const expo = await expoCounts();
 
   const leadPayload = leads?.data ?? leads;
   const leadStats = leadPayload?.stats || {};
@@ -165,8 +168,24 @@ export async function collectSidebarCounts(authHeader, adminId) {
     owners: {
       pendingEquipment: num(owners?.data?.pendingEquipment ?? owners?.data?.pendingBins),
     },
+    expo,
     generatedAt: new Date().toISOString(),
   };
+}
+
+/** Expo badges: registrations to approve + bookings that need an admin. */
+async function expoCounts() {
+  try {
+    const [pendingRegistrations, invoiced, needsReview, processing] = await Promise.all([
+      ExpoRegistration.countDocuments({ status: "pending" }),
+      ExpoBooking.countDocuments({ status: "invoiced" }),
+      ExpoBooking.countDocuments({ status: "needs_review" }),
+      ExpoBooking.countDocuments({ status: "processing" }),
+    ]);
+    return { pendingRegistrations, invoiced, needsReview, processing, bookingsAction: invoiced + needsReview };
+  } catch {
+    return { pendingRegistrations: 0, invoiced: 0, needsReview: 0, processing: 0, bookingsAction: 0 };
+  }
 }
 
 /** GET /api/admin/sidebar-counts */

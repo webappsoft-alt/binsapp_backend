@@ -278,6 +278,20 @@ export async function getLoginStatusByPhone(phone) {
   return lockState(user);
 }
 
+/** Public lock status for an admin email (used by admin login while typing). */
+export async function getLoginStatusByAdminEmail(email) {
+  const normalized = String(email || "").trim().toLowerCase();
+  if (!normalized) {
+    return { locked: false, retryAfterSec: 0, lockedUntil: null, attemptsRemaining: MAX_FAILED_LOGIN_ATTEMPTS };
+  }
+  const user = await User.findOne({ email: normalized, role: "admin" }).select("loginSecurity").lean();
+  const state = lockState(user);
+  // Mask remaining-attempt counts while unlocked so unauthenticated callers cannot probe the admin email.
+  return state.locked
+    ? state
+    : { locked: false, retryAfterSec: 0, lockedUntil: null, attemptsRemaining: MAX_FAILED_LOGIN_ATTEMPTS };
+}
+
 export function assertLoginNotLocked(user) {
   const state = lockState(user);
   if (state.locked) throw new LoginLockedError(state.retryAfterSec, state.lockedUntil);

@@ -112,7 +112,7 @@ class adminService {
   async adminLogin(email, password, ctx = null) {
     try {
       const user = await User.findOne({
-        email: String(email || "").toLowerCase(),
+        email: String(email || "").trim().toLowerCase(),
         role: "admin",
       });
       // Same answer for unknown email and wrong password, so the admin email can't be probed.
