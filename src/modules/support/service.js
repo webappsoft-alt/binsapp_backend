@@ -17,22 +17,56 @@ import { emitToAdmins } from "../../utils/presence.js";
 
 const ACCOUNT_CATEGORIES = new Set(["account", "account_security"]);
 
-/** Bell notification + push for the admin; urgent ones also pop up live in an open admin panel. */
-async function notifyAdmin({ title, description, userId, urgent = false, payload = {} }) {
-  const adminUser = await User.findOne({ role: "admin" }).select("fcmtoken").lean();
-  if (!adminUser?._id) return;
-  io?.to(`user_${adminUser._id}`).emit("admin-noti", { success: true, title, message: description, type: "support" });
-  if (urgent) emitToAdmins("admin:urgent", { title, message: description, type: "support", ...payload, at: new Date().toISOString() });
-  sendNotification({
-    user: userId || "",
-    to_id: adminUser._id.toString(),
-    description,
-    type: "support",
-    title,
-    fcmtoken: adminUser.fcmtoken || "",
-    email: "",
-    isImportant: true,
-  }).catch((err) => logger.warn("Failed to send admin push notification:", err?.message));
+/** Bell notification + push for every admin; urgent tickets also pop up live. */
+async function notifySupportAdmins({ title, description, userId, support, urgent = false, payload = {} }) {
+  try {
+    const admins = await User.find({ $or: [{ role: "admin" }, { type: "admin" }] })
+      .select("_id fcmtoken")
+      .lean();
+    const metadata = {
+      kind: "support_ticket",
+      path: "/support",
+      refId: String(support?._id || payload.ticketId || ""),
+      supportId: String(support?.supportId || payload.supportId || ""),
+      source: "support",
+    };
+
+    await Promise.all(admins.map(async (adminUser) => {
+      const adminId = adminUser._id.toString();
+      io?.to(`user_${adminId}`).emit("admin-noti", {
+        success: true,
+        title,
+        message: description,
+        type: "support",
+        metadata,
+      });
+      await sendNotification({
+        // Guest tickets have no sender account; use the recipient admin to satisfy Notification.user.
+        user: userId || adminId,
+        to_id: adminId,
+        description,
+        type: "support",
+        title,
+        fcmtoken: adminUser.fcmtoken || "",
+        metadata,
+        email: "",
+        isImportant: true,
+      });
+    }));
+
+    if (urgent) {
+      emitToAdmins("admin:urgent", {
+        title,
+        message: description,
+        type: "support",
+        ...payload,
+        ...metadata,
+        at: new Date().toISOString(),
+      });
+    }
+  } catch (err) {
+    logger.warn("support.admin_notification_failed", { message: err?.message });
+  }
 }
 
 const KIND_LABEL = {
@@ -61,35 +95,23 @@ class SupportService {
       await support.save();
 
       if (urgent) {
-        notifyAdmin({
+        await notifySupportAdmins({
           title: "Urgent: account support request",
           description: `${support.name || "A user"} needs help with their account (${support.supportId}).`,
           userId,
+          support,
           urgent: true,
           payload: { supportId: support.supportId, ticketId: String(support._id) },
-        }).catch(() => {});
+        });
         return support;
       }
 
-      const adminUser = await User.findOne({ role: "admin" }).lean();
-      if (adminUser?._id) {
-        io.to(`user_${adminUser._id}`).emit("admin-noti", {
-          success: true,
-          title: "New Support Ticket",
-          message: `A User have created a new Support ticket!`,
-          type: "support",
-        });
-        sendNotification({
-          user: userId || "",
-          to_id: adminUser._id.toString(),
-          description: `A User have created a new Support ticket!`,
-          type: "support",
-          title: "New Support Ticket",
-          fcmtoken: adminUser?.fcmtoken || "",
-          email: "",
-          isImportant: true,
-        }).catch((err) => logger.warn("Failed to send admin push notification:", err?.message));
-      }
+      await notifySupportAdmins({
+        title: "New Support Ticket",
+        description: `${support.name || "A user"} created support ticket ${support.supportId}.`,
+        userId,
+        support,
+      });
       return support;
     } catch (error) {
       logger.error(error);
@@ -177,10 +199,11 @@ class SupportService {
     }
 
     const who = user.name || user.phone || "A user";
-    notifyAdmin({
+    await notifySupportAdmins({
       title: "URGENT: account security report",
       description: `${who} says a ${label} on their account was not them (${entry.location || "unknown location"}, ${entry.device || "unknown device"}). Ticket ${support.supportId}.`,
       userId: user._id,
+      support,
       urgent: true,
       payload: {
         supportId: support.supportId,
@@ -191,7 +214,7 @@ class SupportService {
         device: entry.device || "",
         ip: entry.ip || "",
       },
-    }).catch(() => {});
+    });
 
     logActivity({
       user,
