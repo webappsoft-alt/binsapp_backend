@@ -28,6 +28,13 @@ const expoConfigSchema = new mongoose.Schema(
       headline: { type: String, default: "", trim: true, maxlength: 120 },
       subline: { type: String, default: "", trim: true, maxlength: 240 },
     },
+    /**
+     * Text visitors/exhibitors about their own registration or booking.
+     * Team texts: platform-wide Admin SMS alerts.
+     */
+    sms: {
+      visitorEnabled: { type: Boolean, default: true },
+    },
     /** Admin-set quantities for adjustable sponsorships (null = no extra cap). */
     sponsorLimits: {
       gold: { type: Number, default: null, min: 0 },

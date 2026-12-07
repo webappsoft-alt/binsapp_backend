@@ -2162,6 +2162,7 @@ import {
   resendAdminSms,
   syncAdminSmsStatus,
 } from "./smsLogs.controller.js";
+import { getAdminSmsAlerts, updateAdminSmsAlerts, markIntroSeen, sendTestAlert } from "./smsAlerts.js";
 import {
   getAdminProviderEstimates,
   getAdminProviderEstimateById,
@@ -2195,6 +2196,34 @@ router.use("/sales-agent/knowledge", salesKnowledgeAdminRoutes);
 
 // CRM & Oversight: SMS Delivery Logs & Twilio Tracking
 router.get("/sms-logs", authenticate, admin, getAdminSmsLogs);
+router.get("/sms-alerts", authenticate, admin, async (req, res, next) => {
+  try {
+    res.json({ success: true, data: await getAdminSmsAlerts(req.user?._id) });
+  } catch (err) {
+    next(err);
+  }
+});
+router.put("/sms-alerts", authenticate, admin, async (req, res, next) => {
+  try {
+    res.json({ success: true, data: await updateAdminSmsAlerts(req.user?._id, req.body || {}) });
+  } catch (err) {
+    next(err);
+  }
+});
+router.post("/sms-alerts/intro-seen", authenticate, admin, async (req, res, next) => {
+  try {
+    res.json({ success: true, data: await markIntroSeen(req.user?._id) });
+  } catch (err) {
+    next(err);
+  }
+});
+router.post("/sms-alerts/test", authenticate, admin, async (req, res, next) => {
+  try {
+    res.json({ success: true, data: await sendTestAlert(req.body?.phone, req.user?._id) });
+  } catch (err) {
+    next(err);
+  }
+});
 router.post("/sms-logs/send", authenticate, admin, sendAdminSms);
 router.post("/sms-logs/:id/resend", authenticate, admin, resendAdminSms);
 router.get("/sms-logs/:id/sync", authenticate, admin, syncAdminSmsStatus);

@@ -6,6 +6,7 @@ import { validate } from "../../middlewares/validate.js";
 import expoService from "./service.js";
 import { SPONSOR_PACKAGES } from "./catalog.js";
 import * as reg from "./registrations.js";
+import { setSmsSettings } from "./sms.js";
 
 const router = express.Router();
 
@@ -63,7 +64,7 @@ const registerSchema = Joi.object({
   utm: utmSchema,
 });
 const trackSchema = Joi.object({
-  path: Joi.string().valid("exhibitor", "sponsor", "industry", "builder", "provider", "family").required(),
+  path: Joi.string().valid("landing", "exhibitor", "sponsor", "industry", "builder", "provider", "family").required(),
   step: Joi.string().valid("view", "start", "checkout").required(), // "complete" is counted by the server
   utm: utmSchema,
 });
@@ -135,7 +136,28 @@ router.put(
   validate(Joi.object({ open: Joi.boolean(), maxPerOrder: Joi.number().integer().min(1).max(50) })),
   wrap((req) => reg.adminSetRegistration(req.body)),
 );
+router.put(
+  "/admin/sms-settings",
+  authenticate,
+  admin,
+  validate(
+    Joi.object({
+      visitorEnabled: Joi.boolean(),
+    }),
+  ),
+  wrap((req) => setSmsSettings(req.body)),
+);
 router.get("/admin/funnel", authenticate, admin, wrap((req) => reg.funnel(req.query)));
+router.get("/admin/campaign-qr", authenticate, admin, async (req, res, next) => {
+  try {
+    const png = await reg.campaignQrPng(req.query.url);
+    res.set("Content-Type", "image/png");
+    res.set("Cache-Control", "private, max-age=300");
+    res.send(png);
+  } catch (err) {
+    next(err);
+  }
+});
 router.get("/admin/bookings", authenticate, admin, wrap((req) => expoService.adminList(req.query)));
 router.post("/admin/bookings", authenticate, admin, validate(adminBookingSchema), wrap((req) => expoService.adminCreateBooking(req.body)));
 router.patch(

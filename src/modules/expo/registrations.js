@@ -9,6 +9,7 @@ import { sendAdminEmailToUser } from "../../utils/emailservice.js";
 import { BadRequestError, NotFoundError } from "../../utils/apiError.js";
 import { EXPO_EVENT_NAME } from "./catalog.js";
 import { notifyExpoAdmins } from "./adminAlerts.js";
+import { smsCustomer, smsSettings } from "./sms.js";
 
 /**
  * Visitor registration. Admission is FREE for every approved registration —
@@ -27,7 +28,8 @@ export const REG_CATEGORIES = {
   family: "General Public / Family",
 };
 const REG_PATHS = Object.keys(REG_CATEGORIES);
-const TRACK_PATHS = ["exhibitor", "sponsor", ...REG_PATHS];
+/** "landing" = the /expo page itself (views only); the rest are funnels. */
+const TRACK_PATHS = ["landing", "exhibitor", "sponsor", ...REG_PATHS];
 const TRACK_STEPS = ["view", "start", "checkout", "complete"];
 /** Statuses that hold a valid QR pass (approved + legacy issued tickets). */
 const ISSUED = ["approved", "registered", "paid"];
@@ -36,6 +38,8 @@ const newReference = () => `EXPT-${crypto.randomBytes(4).toString("hex").toUpper
 const newToken = () => crypto.randomBytes(18).toString("base64url");
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const firstName = (name) => String(name || "").trim().split(/\s+/)[0] || "there";
 
 function frontendBase() {
   return String(config.get("redirectFrontendUrl") || "https://binsapp.ai").replace(/\/+$/, "");
@@ -67,6 +71,7 @@ export function publicRegistration(cfg) {
 /** Count one funnel step. Never throws — tracking must not break the page. */
 export async function track({ path, step, utm = {} }) {
   if (!TRACK_PATHS.includes(path) || !TRACK_STEPS.includes(step)) return { ok: false };
+  if (path === "landing" && step !== "view") return { ok: false };
   const day = new Date().toISOString().slice(0, 10);
   const source = String(utm.utm_source || "direct").toLowerCase().slice(0, 60);
   const campaign = String(utm.utm_campaign || "").toLowerCase().slice(0, 80);
@@ -83,26 +88,45 @@ export async function track({ path, step, utm = {} }) {
   return { ok: true };
 }
 
-/** Funnel per path (views → started → submitted → approved) for the admin. */
+/**
+ * Funnel per path (views → started → submitted → approved/paid) for the admin,
+ * plus visits and results per traffic source and per campaign.
+ * "landing" = views of the /expo page; "visits" below = landing + path page views.
+ */
 export async function funnel({ days = 30 } = {}) {
   const since = new Date(Date.now() - Math.max(1, Math.min(365, Number(days) || 30)) * 86400000).toISOString().slice(0, 10);
   const rows = await ExpoTrackEvent.aggregate([
     { $match: { day: { $gte: since } } },
-    { $group: { _id: { path: "$path", step: "$step", source: "$source" }, n: { $sum: "$count" } } },
+    { $group: { _id: { path: "$path", step: "$step", source: "$source", campaign: "$campaign" }, n: { $sum: "$count" } } },
   ]);
   const paths = Object.fromEntries(TRACK_PATHS.map((p) => [p, { view: 0, start: 0, checkout: 0, complete: 0 }]));
+  const blank = () => ({ landing: 0, views: 0, started: 0, submitted: 0, complete: 0 });
   const sources = {};
+  const campaigns = {};
   for (const r of rows) {
-    paths[r._id.path][r._id.step] += r.n;
-    const key = r._id.source || "direct";
-    sources[key] ||= { source: key, view: 0, complete: 0 };
-    if (r._id.step === "view") sources[key].view += r.n;
-    if (r._id.step === "complete") sources[key].complete += r.n;
+    const { path, step } = r._id;
+    if (!paths[path]) continue;
+    paths[path][step] += r.n;
+    const source = r._id.source || "direct";
+    const campaign = r._id.campaign || "";
+    const sk = source;
+    const ck = `${source}|${campaign}`;
+    sources[sk] ||= { source, ...blank() };
+    campaigns[ck] ||= { source, campaign, ...blank() };
+    for (const bucket of [sources[sk], campaigns[ck]]) {
+      if (path === "landing") bucket.landing += r.n;
+      else if (step === "view") bucket.views += r.n;
+      else if (step === "start") bucket.started += r.n;
+      else if (step === "checkout") bucket.submitted += r.n;
+      else if (step === "complete") bucket.complete += r.n;
+    }
   }
+  const byReach = (a, b) => b.landing + b.views - (a.landing + a.views) || b.complete - a.complete;
   return {
     since,
     paths,
-    sources: Object.values(sources).sort((a, b) => b.view - a.view).slice(0, 20),
+    sources: Object.values(sources).sort(byReach).slice(0, 20),
+    campaigns: Object.values(campaigns).filter((c) => c.campaign).sort(byReach).slice(0, 30),
   };
 }
 
@@ -243,6 +267,12 @@ export async function register(input) {
   });
   track({ path, step: "checkout", utm: reg.tracking?.utm || {} }); // "submitted"
   await sendReceivedEmail(reg);
+  smsCustomer({
+    phone: reg.phone,
+    kind: "expo_registration_received",
+    refId: reg.reference,
+    body: `BINS APP Expo 2027: Hi ${firstName(reg.name)}, we received your free registration ${reg.reference} for ${people} ${people === 1 ? "person" : "people"}. We'll text and email your QR pass once it's approved.`,
+  });
   notifyExpoAdmins({
     kind: "expo_registration",
     path: "/expo-registrations",
@@ -270,6 +300,23 @@ export async function ticketByToken(token) {
     checkedInAt: reg.checkedInAt,
     event: EXPO_EVENT_NAME,
   };
+}
+
+/**
+ * Admin campaign tool: QR code (PNG) for a trackable expo link. Only links to
+ * our own website are encoded, so this can't be used as a QR generator for
+ * arbitrary URLs.
+ */
+export async function campaignQrPng(url) {
+  let u;
+  try {
+    u = new URL(String(url || ""));
+  } catch {
+    throw new BadRequestError("Invalid link.");
+  }
+  const allowed = new Set(["binsapp.ai", "www.binsapp.ai", new URL(frontendBase()).hostname]);
+  if (!allowed.has(u.hostname) || !u.pathname.startsWith("/expo")) throw new BadRequestError("Only BINS APP expo links can be turned into a QR code.");
+  return QRCode.toBuffer(u.toString(), { width: 720, margin: 2, errorCorrectionLevel: "M" });
 }
 
 export async function ticketQrPng(token) {
@@ -319,6 +366,7 @@ export async function adminRegistrations({ path = "all", status = "all", search 
     kidsApproved: people[0]?.kids || 0,
     checkedIn,
     settings: regSettings(cfg),
+    sms: smsSettings(cfg),
   };
 }
 
@@ -338,6 +386,13 @@ export async function adminUpdateRegistration(id, { approve, decline, declineRea
     reg.emailSendingAt = null;
     await reg.save();
     track({ path: reg.path, step: "complete", utm: reg.tracking?.utm || {} });
+    // Text first: a mail-server hiccup must not stop the visitor getting their pass link.
+    smsCustomer({
+      phone: reg.phone,
+      kind: "expo_registration_approved",
+      refId: reg.reference,
+      body: `BINS APP Expo 2027: You're approved! ${reg.quantity} ${reg.quantity === 1 ? "person" : "people"} · Sat, Mar 6, 2027 · Dezerland Park Orlando. Your QR pass: ${frontendBase()}/expo/ticket/${reg.qrToken} (also emailed). Concert included.`,
+    });
     await sendApprovedEmail(reg);
   } else if (resendPass) {
     if (!ISSUED.includes(reg.status)) throw new BadRequestError("Only approved registrations can receive a QR pass.");
@@ -350,6 +405,12 @@ export async function adminUpdateRegistration(id, { approve, decline, declineRea
     reg.declineReason = String(declineReason || "").trim();
     await reg.save();
     await sendDeclinedEmail(reg);
+    smsCustomer({
+      phone: reg.phone,
+      kind: "expo_registration_declined",
+      refId: reg.reference,
+      body: `BINS APP Expo 2027: Sorry, we couldn't approve registration ${reg.reference}. We've sent details by email — just reply there with any questions.`,
+    });
   }
 
   if (typeof checkIn === "boolean") {

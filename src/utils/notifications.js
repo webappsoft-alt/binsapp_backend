@@ -49,6 +49,14 @@ export const sendNotification = async ({
 
       await notification.save();
 
+      // Text it to the admin SMS-alert numbers too (only when the recipient is an
+      // admin and that alert category is on). Fire-and-forget, never throws.
+      import("../modules/admin/smsAlerts.js")
+        .then(({ forwardAdminAlert }) =>
+          forwardAdminAlert({ to_id, type, title, description, metadata, notificationId: notification._id }),
+        )
+        .catch(() => {});
+
       // Real-time badge: push the new notification (plus the recipient's unread
       // total) to their socket room so apps update without a refresh.
       await emitNewNotification(notification);

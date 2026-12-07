@@ -99,6 +99,17 @@ export async function dispatchSalesAlert(lead, alertType = "NEW_LEAD") {
 
       await notification.save();
       await emitNewNotification(notification);
+      import("../../admin/smsAlerts.js")
+        .then(({ forwardAdminAlert }) =>
+          forwardAdminAlert({
+            to_id: adminUser._id,
+            type: "lead_received",
+            title: notificationTitle,
+            description: notificationDescription,
+            notificationId: notification._id,
+          }),
+        )
+        .catch(() => {});
     }
   } catch (dbErr) {
     logger.warn("Saving notification document failed:", dbErr?.message);

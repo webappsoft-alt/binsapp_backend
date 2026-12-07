@@ -10,6 +10,7 @@ import { scheduleSidebarCountsBroadcast } from "../admin/sidebarCounts.js";
  *  - saved Notification → bell list + unread badge (pushed live over the socket)
  *  - FCM push to the admin's device (if they have a token)
  *  - "admin-noti" socket event → toast popup in an open admin tab
+ *  - SMS to the team numbers (Admin SMS alerts, via sendNotification)
  *  - sidebar badge recount (needed for Stripe webhooks, which bypass the
  *    /api write hook)
  *

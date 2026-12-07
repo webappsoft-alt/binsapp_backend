@@ -20,6 +20,7 @@ import {
 } from "./catalog.js";
 import { publicRegistration, track } from "./registrations.js";
 import { notifyExpoAdmins } from "./adminAlerts.js";
+import { smsCustomer } from "./sms.js";
 
 /** Stripe Checkout sessions last at least 30 min; the hold matches it. */
 const HOLD_MINUTES = 30;
@@ -308,6 +309,12 @@ class ExpoService {
         title: "Expo booking needs review — paid but location taken",
         description: `${booking.company?.name} paid ${money(booking.amount)} for ${booking.label} after their hold expired and it was taken. Refund or reassign · ${booking.reference}`,
       });
+      smsCustomer({
+        phone: booking.company?.phone,
+        kind: "expo_booking_review",
+        refId: booking.reference,
+        body: `BINS APP Expo 2027: We received your payment for ${booking.reference}, but that location was taken meanwhile. Our team will contact you to pick another spot or refund. Please don't pay again.`,
+      });
       const needsReview = await ExpoBooking.findById(booking._id);
       await this.sendBookingStatusNotice(needsReview, {
         subject: `Action needed for your Expo booking — ${booking.reference}`,
@@ -422,6 +429,12 @@ class ExpoService {
       refId: booking.reference,
       title: booking.kind === "sponsor" ? "Expo sponsorship secured" : "Expo booth secured",
       description: `${booking.company?.name} · ${booking.label} · ${money(booking.amount)} paid${booking.createdByAdmin ? " (marked paid by admin)" : " via Stripe"} · ${booking.reference}`,
+    });
+    smsCustomer({
+      phone: booking.company?.phone,
+      kind: "expo_booking_paid",
+      refId: booking.reference,
+      body: `BINS APP Expo 2027: Payment received, you're confirmed! ${booking.label}${booking.boothId && !String(booking.label).includes(booking.boothId) ? ` (location ${booking.boothId})` : ""} · ${money(booking.amount)} · Ref ${booking.reference}. Details are in your email.`,
     });
     const where = booking.boothId ? `<p><strong>Your location:</strong> ${booking.boothId}</p>` : "";
     const html = `
