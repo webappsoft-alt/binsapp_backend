@@ -17,21 +17,45 @@ class LeadService {
       notes,
     } = data;
 
-    if (!companyName || !contactName || !email || !phone) {
+    // Plain text only: drop any HTML tags people type into the public form.
+    const clean = (v, max = 500) =>
+      String(v ?? "")
+        .replace(/<[^>]*>/g, "")
+        .trim()
+        .slice(0, max);
+    const companyNameC = clean(companyName, 200);
+    const contactNameC = clean(contactName, 200);
+    const emailC = clean(email, 254).toLowerCase();
+    const phoneC = clean(phone, 40);
+
+    if (!companyNameC || !contactNameC || !emailC || !phoneC) {
       throw new BadRequestError(
         "companyName, contactName, email, and phone are required",
       );
     }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(emailC)) {
+      throw new BadRequestError("Please enter a valid email address.");
+    }
+
+    // Same email again within 24 hours: return the open lead instead of a duplicate.
+    const recent = await Lead.findOne({
+      email: emailC,
+      status: "new",
+      createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+    });
+    if (recent) {
+      return recent;
+    }
 
     const lead = await Lead.create({
-      companyName,
-      contactName,
-      email,
-      phone,
-      serviceArea: serviceArea || "",
+      companyName: companyNameC,
+      contactName: contactNameC,
+      email: emailC,
+      phone: phoneC,
+      serviceArea: clean(serviceArea, 200),
       estimatedMonthlyVolume: Number(estimatedMonthlyVolume) || 0,
       numberOfLocations: Number(numberOfLocations) || 1,
-      notes: notes || "",
+      notes: clean(notes, 2000),
       status: "new",
     });
 
@@ -41,14 +65,14 @@ class LeadService {
       customer: null,
       type: "lead_received",
       title: "New commercial demo request",
-      description: `${companyName} (${contactName}) requested a demo. Volume: ${lead.estimatedMonthlyVolume}/mo, locations: ${lead.numberOfLocations}.`,
+      description: `${companyNameC} (${contactNameC}) requested a demo. Volume: ${lead.estimatedMonthlyVolume}/mo, locations: ${lead.numberOfLocations}.`,
       notifyAdmin: true,
       metadata: {
         action: "lead_received",
         leadId: lead._id.toString(),
-        email,
-        phone,
-        companyName,
+        email: emailC,
+        phone: phoneC,
+        companyName: companyNameC,
         contactName,
       },
     }).catch((err) => logger.error("lead notify failed", err));

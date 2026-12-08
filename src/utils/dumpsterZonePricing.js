@@ -439,3 +439,79 @@ export function pickPackagePrice(pricedDumpster, numDays = 1) {
     total: packagePrice + extraDays * extraDay,
   };
 }
+
+/**
+ * Same package rule the booking screen uses (frontend/lib/dumpsterPricing.js
+ * calculateDumpsterPrice): 7+ days → 7-day package, 3+ → 3-day, else 1-day;
+ * extra days at the extra-day rate; extra tons at the overage rate; × quantity.
+ * Add-on protections are not included (they only raise the price).
+ */
+function consumerRentalTotal(priced, { numDays, quantity, additionalTons }) {
+  const days = Math.max(1, Number(numDays) || 1);
+  const qty = Math.max(1, Number(quantity) || 1);
+  const one = Number(priced.price) || 0;
+  let packageDays = 1;
+  let packagePrice = one;
+  if (days >= 7) {
+    packageDays = 7;
+    packagePrice = Number(priced.seven_days_price) || one;
+  } else if (days >= 3) {
+    packageDays = 3;
+    packagePrice = Number(priced.three_days_price) || one;
+  }
+  const extraDayRate = Number(priced.day_price_km) || 0;
+  const extraDaysCost = Math.max(0, days - packageDays) * extraDayRate;
+  const overage =
+    Number(priced.overagePerTon) > 0 ? Number(priced.overagePerTon) : DEFAULT_OVERAGE_PER_TON;
+  const tonsCost = normalizeAdditionalTons(additionalTons) * overage;
+  return Math.round((packagePrice + extraDaysCost + tonsCost) * qty * 100) / 100;
+}
+
+/**
+ * Lowest price a consumer dumpster booking can legitimately have, from the
+ * server's own data: every active pricing zone (including Global Rate) that has
+ * a rate for this size, plus the catalog residential and company prices.
+ * Returns 0 when no price is configured (caller should then skip the check).
+ */
+export async function minimumConsumerDumpsterPrice(
+  dumpster,
+  { numDays = 1, quantity = 1, additionalTons = 0 } = {},
+) {
+  if (!dumpster) return 0;
+  const opts = { numDays, quantity, additionalTons };
+  const totals = [];
+
+  const addCandidate = (priced) => {
+    const total = consumerRentalTotal(priced, opts);
+    if (total > 0) totals.push(total);
+  };
+
+  addCandidate(applyZonePricingToDumpster(dumpster, null));
+  addCandidate(
+    applyZonePricingToDumpster(
+      {
+        ...dumpster,
+        price: dumpster.company_price || dumpster.price,
+        three_days_price: dumpster.company_three_days_price || dumpster.three_days_price,
+        seven_days_price: dumpster.company_seven_days_price || dumpster.seven_days_price,
+        day_price_km: dumpster.company_day_price_km || dumpster.day_price_km,
+        per_dim_rate: dumpster.company_per_dim_rate || dumpster.per_dim_rate,
+      },
+      null,
+    ),
+  );
+
+  const zones = await DumpsterPricingZone.find({ status: "active" }).lean();
+  for (const zone of zones) {
+    const rates = (zone.rates || []).filter((r) => sizesMatch(r.size, dumpster.size));
+    for (const rate of rates) {
+      addCandidate(
+        applyZonePricingToDumpster(dumpster, zone, {
+          materialType: rate.materialType || "standard",
+        }),
+      );
+    }
+  }
+
+  return totals.length ? Math.min(...totals) : 0;
+}

@@ -419,4 +419,23 @@ const config = convict({
 // Perform validation
 config.validate({ allowed: "strict" });
 
+// Default token secrets let anyone sign a valid (even admin) token.
+// Logged loudly instead of stopping the server, so a deploy can't take the
+// site down; set the real values in .env.
+{
+  const insecure = [
+    ["JWT_SECRET", config.get("jwtSecret"), "your_jwt_secret"],
+    ["REFRESH_SECRET", config.get("refreshSecret"), "your_refresh_secret"],
+    ["JWT_ID_PRIVATE_KEY", config.get("jwtIDPrivateKey"), "your_jwt_id_private_key"],
+  ]
+    .filter(([, value, fallback]) => !value || value === fallback)
+    .map(([name]) => name);
+  if (insecure.length) {
+    console.error(
+      `SECURITY: ${insecure.join(", ")} not set — using the built-in default. ` +
+        "Anyone can forge login tokens. Set them in backend/.env.",
+    );
+  }
+}
+
 export default config;

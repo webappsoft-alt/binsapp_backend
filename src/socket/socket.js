@@ -23,7 +23,12 @@ import { registerChatDeleteHandlers } from "./chatDelete.js";
 import { registerReadHandlers, isUserOnline } from "./readReceipts.js";
 import { sendOrderEmailToUser } from "../utils/emailservice.js";
 import { isValidObjectId } from "../utils/_idvalidationhelper.js";
-import { AssignOrder } from "../models/AssignOrder.js";
+import { AssignOrder, SubUserDetail } from "../models/AssignOrder.js";
+import {
+  markPayoutPaid,
+  payoutIdempotencyKey,
+  recordPayoutFailure,
+} from "../utils/providerPayout.js";
 import { ForbiddenError } from "../utils/apiError.js";
 import JobEvent from "../models/JobEvent.js";
 import { ScoreEngine } from "../modules/scoring/scoreEngine.js";
@@ -83,6 +88,7 @@ import {
   DEFAULT_OVERAGE_PER_TON,
   defaultIncludedTonsForSize,
   normalizeAdditionalTons,
+  minimumConsumerDumpsterPrice,
 } from "../utils/dumpsterZonePricing.js";
 import { createOrAppendInvoiceLine } from "../utils/commercialBilling.js";
 import {
@@ -130,7 +136,13 @@ function isAdminReviewApproved(status) {
   return status === "accepted" || status === "approved";
 }
 
-async function consumeApprovedManualReview({ userId, reviewId, callback }) {
+async function consumeApprovedManualReview({
+  userId,
+  reviewId,
+  callback,
+  price,
+  serviceType,
+}) {
   if (!reviewId) return true;
 
   const review = await AdminManualReviewRequest.findOne({
@@ -154,6 +166,36 @@ async function consumeApprovedManualReview({ userId, reviewId, callback }) {
     return false;
   }
 
+  if (serviceType && review.service_type && review.service_type !== serviceType) {
+    callback({
+      success: false,
+      message: "This review is for a different service.",
+    });
+    return false;
+  }
+
+  // The booking price can't be lower than the price the admin approved.
+  const approvedTotal = Number(
+    review.finalPricing?.total ??
+      review.finalPricing?.subtotal ??
+      review.metadata?.pricing?.total ??
+      0,
+  );
+  if (price != null && approvedTotal > 0 && Number(price) + 0.01 < approvedTotal) {
+    logger.warn("manual_review.price_below_approved", {
+      userId: String(userId),
+      reviewId: String(reviewId),
+      sentPrice: Number(price),
+      approvedTotal,
+    });
+    callback({
+      success: false,
+      title: "Price Error",
+      message: "The price doesn't match the approved quote. Please refresh and try again.",
+    });
+    return false;
+  }
+
   if (review.userAcceptedStatus === "pending") {
     await AdminManualReviewRequest.updateOne(
       { _id: review._id, userId },
@@ -162,6 +204,27 @@ async function consumeApprovedManualReview({ userId, reviewId, callback }) {
   }
 
   return true;
+}
+
+/**
+ * After a card hold was checked, wrap the socket callback so that any failed
+ * answer releases the hold, unless an order was already created with it.
+ * Stops "no provider found" bookings from leaving money held on the card.
+ */
+function releaseHoldOnFailure(callback, paymentId) {
+  return (payload) => {
+    if (payload && payload.success === false && paymentId) {
+      Order.exists({ paymentId })
+        .then((used) => (used ? null : releaseHold(paymentId)))
+        .catch((err) =>
+          logger.warn("booking.release_hold_on_failure_failed", {
+            paymentId,
+            error: err?.message,
+          }),
+        );
+    }
+    return typeof callback === "function" ? callback(payload) : undefined;
+  };
 }
 
 function parseLocationCoordinates(location) {
@@ -259,6 +322,9 @@ export const initSocket = (server) => {
 
         if (!user) {
           return next(new Error("Authentication error: User not found"));
+        }
+        if (user.status === "deleted" || user.status === "deactivated") {
+          return next(new Error(`Account ${user.status}`));
         }
 
         socket.user = user;
@@ -1270,6 +1336,23 @@ export const initSocket = (server) => {
                 message: "Company not found.",
               });
             }
+            // Only the company owner or a user linked to this company can book on it.
+            const bookingUser = await User.findById(senderId).select("company").lean();
+            const isCompanyMember =
+              String(commercialCompany.user) === senderId ||
+              (bookingUser?.company &&
+                String(bookingUser.company) === String(commercialCompany._id));
+            if (!isCompanyMember) {
+              logger.warn("send-request-rentee.company_not_member", {
+                userId: senderId,
+                companyId: resolvedCompanyId,
+              });
+              return callback({
+                success: false,
+                title: "Company Access",
+                message: "You are not a member of this company account.",
+              });
+            }
             if (commercialCompany.status !== "approved") {
               if (requiresCommercialApproval) {
                 return callback({
@@ -1357,6 +1440,43 @@ export const initSocket = (server) => {
             }
           }
 
+          // Consumer price comes from the app; never trust it below what the
+          // server's own pricing allows (stops $1 / $50 bookings).
+          if (!commercialQuote) {
+            if (!Number.isFinite(authoritativePrice) || authoritativePrice <= 0) {
+              return callback({
+                success: false,
+                title: "Validation Error",
+                message: "A valid price is required.",
+              });
+            }
+            if (
+              (service_type === "Dumbster" || service_type === "dustbin") &&
+              dumbsterId &&
+              isValidObjectId(dumbsterId)
+            ) {
+              const catalogDumpster = await Dumbster.findById(dumbsterId).lean();
+              const minPrice = await minimumConsumerDumpsterPrice(catalogDumpster, {
+                numDays: num_days,
+                quantity,
+                additionalTons: requestedAdditionalTons,
+              });
+              if (minPrice > 0 && authoritativePrice + 0.01 < minPrice) {
+                logger.warn("send-request-rentee.price_below_minimum", {
+                  userId: senderId,
+                  dumbsterId,
+                  sentPrice: authoritativePrice,
+                  minPrice,
+                });
+                return callback({
+                  success: false,
+                  title: "Price Error",
+                  message: "The booking price is out of date. Please refresh and try again.",
+                });
+              }
+            }
+          }
+
           let resolvedPaymentType =
             payment_type === "wallet" ? "wallet" : "stripe";
           // Invoice only for true commercial quotes when the caller has not
@@ -1398,7 +1518,11 @@ export const initSocket = (server) => {
               });
             }
 
-            holdResult = await verifyHold(paymentId);
+            holdResult = await verifyHold(paymentId, {
+              userId: senderId,
+              expectedAmountDollars: authoritativePrice,
+              checkReuse: true,
+            });
             if (!holdResult.valid) {
               return callback({
                 success: false,
@@ -1406,6 +1530,9 @@ export const initSocket = (server) => {
                 message: holdResult.message || "Payment hold is not active.",
               });
             }
+          }
+          if (holdResult?.valid) {
+            callback = releaseHoldOnFailure(callback, paymentId);
           }
 
           const existingSearchingOrder = await Order.findOne({
@@ -1481,6 +1608,8 @@ export const initSocket = (server) => {
               userId: socket.user._id,
               reviewId,
               callback,
+              price: authoritativePrice,
+              serviceType: "Junk Removal",
             });
             if (!junkReviewOk) return;
 
@@ -1507,6 +1636,8 @@ export const initSocket = (server) => {
               userId: socket.user._id,
               reviewId,
               callback,
+              price: authoritativePrice,
+              serviceType: "Tree Removal",
             });
             if (!treeReviewOk) return;
             const milesToMeters = 1609.34;
@@ -1596,6 +1727,12 @@ export const initSocket = (server) => {
               metadata?.insurance_protection || insurance_protection,
             cancellation_insurance:
               metadata?.cancellation_insurance || cancellation_insurance,
+            // Sales tax Stripe added on top of the price (0 when tax is off),
+            // read from the verified hold so receipts can show it.
+            taxAmount:
+              Number(holdResult?.paymentIntent?.metadata?.tax_amount) || 0,
+            taxCalculationId:
+              holdResult?.paymentIntent?.metadata?.tax_calculation_id || "",
             ...(commercialQuote
               ? {
                   quoteSource: commercialQuote.source,
@@ -1982,7 +2119,11 @@ export const initSocket = (server) => {
               });
             }
 
-            holdResult = await verifyHold(paymentId);
+            holdResult = await verifyHold(paymentId, {
+              userId: senderId,
+              expectedAmountDollars: price,
+              checkReuse: true,
+            });
             if (!holdResult.valid) {
               return callback({
                 success: false,
@@ -1990,6 +2131,9 @@ export const initSocket = (server) => {
                 message: holdResult.message || "Payment hold is not active.",
               });
             }
+          }
+          if (holdResult?.valid) {
+            callback = releaseHoldOnFailure(callback, paymentId);
           }
 
           const existingSearchingOrder = await Order.findOne({
@@ -2284,12 +2428,20 @@ export const initSocket = (server) => {
           message: "Sender ID not found.",
         });
       }
-      const { lat, lng, to_id, order } = data;
+      const { lat, lng, order } = data || {};
       const user = await User.findByIdAndUpdate(
         senderId,
         { currentlat: lat, currentlng: lng },
         { new: true },
       );
+      if (!user && Number.isFinite(Number(lat)) && Number.isFinite(Number(lng))) {
+        // Sender is a driver (sub-user): store the position where the
+        // live-location API reads it.
+        await SubUserDetail.updateOne(
+          { _id: senderId },
+          { $set: { location: { type: "Point", coordinates: [Number(lng), Number(lat)] } } },
+        ).catch((err) => logger.warn("location-sent.driver_save_failed", { error: err?.message }));
+      }
 
       // Resolve the order's live delivery state so the customer app can gate the
       // ETA: it should only be shown while the dumpster is actually on the way.
@@ -2299,9 +2451,13 @@ export const initSocket = (server) => {
       let orderStatus = null;
       let originLocation = null;
       let dropoffLocation = null;
+      // Location is only relayed inside a real order, between its own people:
+      // provider or assigned driver -> customer, customer -> provider.
+      // The client's to_id is ignored; the recipient comes from the order.
+      let recipientId = null;
       if (order && isValidObjectId(order)) {
         const trackedOrder = await Order.findById(order)
-          .select("onway status location dustbin")
+          .select("onway status location dustbin user to_id")
           .populate({ path: "dustbin", select: "location" })
           .lean();
         if (trackedOrder) {
@@ -2309,8 +2465,27 @@ export const initSocket = (server) => {
           orderStatus = trackedOrder.status || null;
           dropoffLocation = trackedOrder.location || null;
           originLocation = trackedOrder.dustbin?.location || null;
+          const customerId = trackedOrder.user ? String(trackedOrder.user) : null;
+          const providerId = trackedOrder.to_id ? String(trackedOrder.to_id) : null;
+          if (providerId && senderId === providerId) {
+            recipientId = customerId;
+          } else if (customerId && senderId === customerId) {
+            recipientId = providerId;
+          } else if (
+            await AssignOrder.exists({
+              orderId: trackedOrder._id,
+              subUserDetail: senderId,
+              status: { $nin: ["cancelled", "completed"] },
+            })
+          ) {
+            recipientId = customerId;
+          }
         }
       }
+      if (!recipientId) {
+        return callback?.(user);
+      }
+      const to_id = recipientId;
 
       // Unified tracking channel: emit `location-update` with the same payload
       // shape as the HTTP paths (PUT /user/latlongs, POST /assign-order/updateLocation)
@@ -4732,6 +4907,7 @@ export const initSocket = (server) => {
           cancelation: updatedSession.cancelation,
         });
 
+        let payoutFailureReason = null;
         if (
           !alreadySettled &&
           updatedSession.payment_type !== "wallet" &&
@@ -4745,19 +4921,25 @@ export const initSocket = (server) => {
                 "Capture failed on order completion",
                 captureResult.message,
               );
+              payoutFailureReason = `Customer payment could not be captured: ${captureResult.message || "unknown"}`;
+            } else if (!updatedSession.to_id?.accountId) {
+              payoutFailureReason = "The provider has no Stripe account connected.";
             } else if (
               updatedSession.to_id?.accountId &&
               !updatedSession.transfer
             ) {
-              const transfer = await stripeClient.transfers.create({
-                amount: Math.round(Number(amount) * 100),
-                currency: "usd",
-                destination: updatedSession.to_id.accountId,
-                transfer_group: updatedSession._id.toString(),
-              });
+              const transfer = await stripeClient.transfers.create(
+                {
+                  amount: Math.round(Number(amount) * 100),
+                  currency: "usd",
+                  destination: updatedSession.to_id.accountId,
+                  transfer_group: updatedSession._id.toString(),
+                  metadata: { orderId: updatedSession._id.toString(), flow: "order_payout" },
+                },
+                { idempotencyKey: payoutIdempotencyKey(updatedSession._id) },
+              );
               if (transfer.id) {
-                updatedSession.transferId = transfer.id;
-                updatedSession.transfer = true;
+                markPayoutPaid(updatedSession, transfer.id);
                 const transferMetadata = {
                   reason: completeCopy.transactionReason,
                   orderId: updatedSession._id,
@@ -4796,10 +4978,14 @@ export const initSocket = (server) => {
           } catch (error) {
             updatedSession.transfer = false;
             logger.error("Settlement failed on order completion", error);
+            payoutFailureReason = error?.message || "Stripe transfer failed";
           }
         }
         updatedSession.status = status;
         await updatedSession.save();
+        if (payoutFailureReason && updatedSession.transfer !== true) {
+          await recordPayoutFailure(updatedSession, payoutFailureReason);
+        }
         await OrderTimeline.create({
           order: updatedSession._id,
           orderDeatil: updatedSession,
@@ -6329,6 +6515,9 @@ export const initSocket = (server) => {
     //BIN ORDER VIEW
     socket.on("Sidebar:count", async (type, callback) => {
       try {
+        if (!["admin", "superadmin"].includes(socket.user?.role)) {
+          return callback?.({ success: false, error: "Admin only" });
+        }
         let count = 0;
         if (type === "order") {
           const statusRows = await Order.aggregate([
@@ -6378,6 +6567,9 @@ export const initSocket = (server) => {
     // Order View Badge Count
     socket.on("Sidebar:view", async (type, callback) => {
       try {
+        if (!["admin", "superadmin"].includes(socket.user?.role)) {
+          return callback?.({ success: false, error: "Admin only" });
+        }
         let count;
         if (type === "order") {
           count = await Order.updateMany(

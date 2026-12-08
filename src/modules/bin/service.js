@@ -6,7 +6,26 @@ import {
   BadRequestError,
   NotFoundError,
   ConflictError,
+  ForbiddenError,
 } from "../../utils/apiError.js";
+
+const isAdminActor = (actor) =>
+  actor?.role === "admin" || actor?.role === "superadmin";
+
+/** Load a listing and make sure the caller owns it (or is an admin). */
+async function findOwnedBinOrThrow(id, actor) {
+  if (!mongoose.isValidObjectId(id)) {
+    throw new NotFoundError("Bin not found");
+  }
+  const existing = await Dustbin.findById(id).select("user").lean();
+  if (!existing) {
+    throw new NotFoundError("Bin not found");
+  }
+  if (!actor || (!isAdminActor(actor) && String(existing.user) !== String(actor._id))) {
+    throw new ForbiddenError("You can only change your own listings.");
+  }
+  return existing;
+}
 import { sendNotification } from "../../utils/notifications.js";
 import { serviceRejectedTemplate } from "../../utils/emailTemplate.js";
 import redisClient from "../../config/redis.js";
@@ -389,9 +408,25 @@ class BinService {
       throw error;
     }
   }
-  async updateBin(id, binData) {
+  async updateBin(id, binData, actor) {
     try {
-      const bin = await Dustbin.findByIdAndUpdate(id, binData, { new: true });
+      await findOwnedBinOrThrow(id, actor);
+      const update = { ...binData };
+      // Owner and verification can't be changed through a normal edit.
+      delete update.user;
+      delete update.userId;
+      if (!isAdminActor(actor)) {
+        delete update.verify;
+      }
+      if (
+        update.quantity !== undefined &&
+        update.quantity !== null &&
+        update.quantity !== "" &&
+        !(Number.isInteger(Number(update.quantity)) && Number(update.quantity) >= 1)
+      ) {
+        throw new BadRequestError("Quantity must be a whole number of at least 1.");
+      }
+      const bin = await Dustbin.findByIdAndUpdate(id, update, { new: true });
       if (!bin) {
         throw new NotFoundError("Bin not found");
       }
@@ -786,8 +821,9 @@ class BinService {
       console.error("Error updating badge count:", error);
     }
   }
-  async deleteBin(id) {
+  async deleteBin(id, actor) {
     try {
+      await findOwnedBinOrThrow(id, actor);
       const dustbin = await Dustbin.findByIdAndUpdate(
         id,
         {

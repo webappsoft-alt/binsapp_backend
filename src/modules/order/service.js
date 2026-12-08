@@ -1421,7 +1421,12 @@ class OrderService {
 
     const subDriver = order.assignOrder?.subUserDetail;
     const subCoords = subDriver?.location?.coordinates;
-    if (Array.isArray(subCoords) && subCoords.length === 2) {
+    // [0, 0] is the schema default ("never sent"), not a real position.
+    const subHasFix =
+      Array.isArray(subCoords) &&
+      subCoords.length === 2 &&
+      !(Number(subCoords[0]) === 0 && Number(subCoords[1]) === 0);
+    if (subHasFix) {
       currentlng = subCoords[0];
       currentlat = subCoords[1];
       driverId = subDriver._id;

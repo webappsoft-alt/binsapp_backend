@@ -174,9 +174,13 @@ export async function updateUser(userId, updates = {}) {
   ]);
   if (!user) throw new NotFoundError("User not found");
   if (updates.email) {
+    // Email is unique across every account type (the client's `type` no longer
+    // decides which accounts are compared), case-insensitive.
+    const emailNorm = String(updates.email).trim().toLowerCase();
+    const escaped = emailNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const checkEmail = await User.countDocuments({
-      email: updates.email?.toLowerCase(),
-      type: updates.type,
+      email: { $regex: `^${escaped}$`, $options: "i" },
+      status: { $ne: "deleted" },
       _id: { $ne: userId },
     });
     if (checkEmail > 0) throw new BadRequestError("Email already exists");

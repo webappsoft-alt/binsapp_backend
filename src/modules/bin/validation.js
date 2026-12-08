@@ -17,7 +17,7 @@ export const createBin = Joi.object({
   insurance_issue_date: Joi.date().optional().allow("").allow(null),
   insurance_expiry_date: Joi.date().optional().allow("").allow(null),
   type: Joi.string().optional().valid("trailor", "rolloff").default(null),
-  quantity: Joi.number().required(),
+  quantity: Joi.number().integer().min(1).required(),
   description: Joi.string().optional().allow("").allow(null),
   userId: Joi.string().optional().allow("").allow(null),
   radius: Joi.number().optional().allow("").allow(null),
@@ -64,10 +64,10 @@ export const updateBin = Joi.object({
   }).optional(),
   order_extension_price: Joi.number().optional().allow("").allow(null),
 })
-  .or("dumbster", "junkRemoval", "treeRemoval", "portaPotty")
-  .xor("dumbster", "junkRemoval", "treeRemoval", "portaPotty")
+  // An edit may leave the service type out (e.g. a quantity-only change),
+  // but may not send more than one.
+  .oxor("dumbster", "junkRemoval", "treeRemoval", "portaPotty")
   .messages({
-    "object.xor":
-      "Please provide exactly one service type (Dumbster, Junk, Tree, or Porta Potty).",
-    "object.missing": "One of the service types is required.",
+    "object.oxor":
+      "Please provide only one service type (Dumbster, Junk, Tree, or Porta Potty).",
   });

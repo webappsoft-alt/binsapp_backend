@@ -78,7 +78,8 @@ export class ApiError extends Error {
     )
       response.metadata = this.metadata;
 
-    if (process.env.NODE_ENV !== "production") {
+    // Stack traces only in local development (also hidden when NODE_ENV is unset).
+    if (process.env.NODE_ENV === "development") {
       response.stack = this.stack;
     }
 

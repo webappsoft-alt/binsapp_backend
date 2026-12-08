@@ -219,22 +219,82 @@ class PaymentService {
       if (!user) {
         throw new NotFoundError("User not found");
       }
+      const type = data?.type;
+      if (type !== "credit" && type !== "debit") {
+        throw new BadRequestError("Transaction type must be credit or debit.");
+      }
+
+      if (type === "credit") {
+        // Wallet credit only from a verified, unused Stripe top-up payment of this user.
+        // The amount comes from Stripe, never from the request body.
+        const paymentId = String(data?.stripePaymentIntentId || "").trim();
+        if (!paymentId) {
+          throw new BadRequestError("A completed top-up payment is required.");
+        }
+        let pi;
+        try {
+          pi = await stripe.paymentIntents.retrieve(paymentId);
+        } catch (err) {
+          throw new BadRequestError("Top-up payment not found.");
+        }
+        if (pi.status !== "succeeded") {
+          throw new BadRequestError("Top-up payment is not completed.");
+        }
+        const ownsByCustomer = user.cus_id && pi.customer === user.cus_id;
+        const ownsByMeta = pi.metadata?.userId === String(user._id);
+        if (!ownsByCustomer && !ownsByMeta) {
+          throw new BadRequestError("Top-up payment does not belong to this user.");
+        }
+        if (pi.metadata?.purpose !== "wallet_topup") {
+          throw new BadRequestError("This payment is not a wallet top-up.");
+        }
+        const alreadyUsed = await Transaction.exists({
+          stripePaymentIntentId: paymentId,
+          type: "credit",
+        });
+        if (alreadyUsed) {
+          throw new ConflictError("This top-up payment was already added to the wallet.");
+        }
+        const amount = Math.round(Number(pi.amount_received || pi.amount)) / 100;
+        // Unique partial index on (stripePaymentIntentId, walletTopUp) blocks a parallel second credit.
+        await Transaction.create({
+          user: user._id,
+          order: null,
+          amount,
+          type: "credit",
+          stripePaymentIntentId: paymentId,
+          walletTopUp: true,
+          metadata: { ...(data.metadata || {}), source: "wallet_topup" },
+        });
+        const updated = await User.findByIdAndUpdate(
+          user._id,
+          { $inc: { balance: amount } },
+          { new: true },
+        );
+        return updated.balance;
+      }
+
+      // Debit: the user pays from their own balance. Positive amounts only, never below 0.
+      const amount = Math.round(Number(data?.amount) * 100) / 100;
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new BadRequestError("Amount must be a positive number.");
+      }
+      const updated = await User.findOneAndUpdate(
+        { _id: user._id, balance: { $gte: amount } },
+        { $inc: { balance: -amount } },
+        { new: true },
+      );
+      if (!updated) {
+        throw new BadRequestError("Insufficient wallet balance.");
+      }
       await Transaction.create({
         user: user._id,
         order: data.order || null,
-        amount: data.amount,
-        type: data.type,
-        stripePaymentIntentId: data.stripePaymentIntentId,
-        metadata: data.metadata,
+        amount,
+        type: "debit",
+        metadata: data.metadata || {},
       });
-
-      if (data.type === "credit") {
-        user.balance += data.amount;
-      } else if (data.type === "debit") {
-        user.balance -= data.amount;
-      }
-      await user.save();
-      return user.balance;
+      return updated.balance;
     } catch (error) {
       logger.error(error);
       throw error;
@@ -488,6 +548,7 @@ class PaymentService {
         customer: cus_id,
         setup_future_usage: "off_session",
         automatic_payment_methods: { enabled: true },
+        metadata: { userId: String(user._id), purpose: "wallet_topup" },
       });
       return {
         paymentIntent: paymentIntent.client_secret,

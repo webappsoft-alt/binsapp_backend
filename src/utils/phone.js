@@ -1,6 +1,8 @@
 /**
  * Normalize phone to E.164 where possible.
  * Pakistan local: 03117384180 -> +923117384180
+ * A bare 10-digit number is US (+1), including 3xx area codes (305, 310, 312…).
+ * Pakistani numbers need the leading 0 or +92.
  */
 export function normalizePhone(phone) {
   let p = String(phone || "")
@@ -12,8 +14,6 @@ export function normalizePhone(phone) {
       p = `+${p.slice(2)}`;
     } else if (p.startsWith("00") && p.length > 4) {
       p = `+${p.slice(2)}`;
-    } else if (p.length === 10 && p.startsWith("3")) {
-      p = `+92${p}`;
     } else if (p.length === 11 && p.startsWith("03")) {
       p = `+92${p.slice(1)}`;
     } else if (p.length === 10) {

@@ -96,6 +96,14 @@ const orderSchema = new mongoose.Schema(
       default: false,
     },
     transferId: String,
+    // Provider payout state for completed card orders (see utils/providerPayout.js).
+    payout: {
+      status: { type: String, enum: ["paid", "failed", "retrying", null], default: null },
+      reason: { type: String, default: "" },
+      attempts: { type: Number, default: 0 },
+      lastAttemptAt: { type: Date, default: null },
+      paidAt: { type: Date, default: null },
+    },
     dropoffimage: String,
     transfer: {
       type: Boolean,

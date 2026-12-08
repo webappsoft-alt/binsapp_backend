@@ -2269,4 +2269,24 @@ router.get("/financials/payments", authenticate, admin, getAdminPaymentsLedgerCo
 router.get("/reports", authenticate, admin, getAdminReports);
 router.get("/calendar", authenticate, admin, getAdminCalendarOrders);
 
+// Provider payouts that failed or never ran (completed card orders).
+router.get("/payouts/unpaid", authenticate, admin, async (req, res, next) => {
+  try {
+    const { listUnpaidProviderOrders } = await import("../../utils/providerPayout.js");
+    const data = await listUnpaidProviderOrders({ limit: req.query.limit });
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+router.post("/orders/:id/retry-payout", authenticate, admin, async (req, res, next) => {
+  try {
+    const { retryProviderPayout } = await import("../../utils/providerPayout.js");
+    const result = await retryProviderPayout(req.params.id, req.user?._id);
+    res.status(result.success ? 200 : 400).json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
 export default router;

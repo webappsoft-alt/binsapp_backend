@@ -81,7 +81,9 @@ export function paymentStatusOf(order) {
   if (order.status === "completed") {
     return order.transfer
       ? { key: "released", label: "Paid", hint: "" }
-      : { key: "on_hold", label: "On Hold", hint: "Job completed — payment held in escrow until release." };
+      : // Same key as the admin ledger (escrow not yet released to the provider),
+        // but the customer's document reads "Paid": their payment is complete.
+        { key: "on_hold", label: "Paid", hint: "Job completed — payment received." };
   }
   return { key: "in_process", label: "In Process", hint: "Service in progress — payment held in escrow." };
 }
@@ -182,7 +184,7 @@ const moneyVars = (m) => ({
 });
 
 /** Template variables for a customer order. docType: "invoice" | "receipt". */
-export function buildOrderInvoiceData(order, { docType = "invoice" } = {}) {
+export function buildOrderInvoiceData(order, { docType = "invoice", billingDueDate = null } = {}) {
   const orderNo = orderNumberOf(order);
   const tag = String(orderNo).replace(/[^A-Za-z0-9]/g, "");
   const customer = order.user && typeof order.user === "object" ? order.user : {};
@@ -204,9 +206,15 @@ export function buildOrderInvoiceData(order, { docType = "invoice" } = {}) {
   const addonTotal = addons.reduce((a, x) => a + x.amount, 0);
   const components = surchargeTotal + overage + additionalTonnage + extra + addonTotal;
 
-  // `price` is what the customer was charged (the ledger's "Customer Paid").
+  // `price` is what the customer was charged at checkout. Weight overage is
+  // charged later from the overage hold and is NOT inside `price`, so it is
+  // added on top instead of being taken out of the rental line.
   const price = num(order.price);
-  let base = price > components ? price - components : num(order.amount) || price;
+  const checkoutComponents = components - overage;
+  let base =
+    price > checkoutComponents
+      ? price - checkoutComponents
+      : num(order.amount) || price;
 
   const sizeLabel = order.dustbin?.size ? `${order.dustbin.size} Yard ` : "";
   const service = nice(order.service_type || "Dumpster");
@@ -254,9 +262,12 @@ export function buildOrderInvoiceData(order, { docType = "invoice" } = {}) {
     items.push({ description: a.description, quantity: "1", unitPrice: money(a.amount), amount: money(a.amount) });
   }
 
-  const total = base + components;
+  const subtotal = base + components;
+  // Sales tax actually charged at checkout (stored on the order from the Stripe hold).
+  const tax = Math.max(0, num(order.metadata?.taxAmount));
+  const total = subtotal + tax;
   const method = String(order.payment_type || "stripe").toLowerCase();
-  const dueDate = fmtDate(order.start_date || order.createdAt);
+  const dueDate = fmtDate(billingDueDate || order.start_date || order.createdAt);
   const m = orderMoney(order, total, method, dueDate);
 
   return {
@@ -272,9 +283,9 @@ export function buildOrderInvoiceData(order, { docType = "invoice" } = {}) {
     orderNumber: orderNo,
     serviceAddress: order.address || "",
     items,
-    subtotal: money(total),
-    taxRate: "0%",
-    tax: money(0),
+    subtotal: money(subtotal),
+    taxRate: tax > 0 && price > 0 ? `${((tax / price) * 100).toFixed(2)}%` : "0%",
+    tax: money(tax),
     discount: "",
     total: money(total),
     ...moneyVars(m),

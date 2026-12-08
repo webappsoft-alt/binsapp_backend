@@ -42,6 +42,59 @@ import {
 import { sendEmail } from "../../utils/emailHelper.js";
 import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
+import {
+  markPayoutPaid,
+  payoutIdempotencyKey,
+  recordPayoutFailure,
+} from "../../utils/providerPayout.js";
+
+const PICKUP_NEEDS_DELIVERY = new Set(["Dumbster", "Porta Potty"]);
+
+/**
+ * A driver step is allowed only for the order's provider or a driver with a
+ * live assignment on that order, only while the order is accepted, and (for
+ * dumpsters / porta potties) pickup steps only after delivery is done.
+ */
+async function assertDriverOrderAccess(actorId, orderId, { step = "delivery" } = {}) {
+  if (!orderId || !mongoose.Types.ObjectId.isValid(String(orderId))) {
+    throw new BadRequestError("A valid order ID is required");
+  }
+  const order = await Order.findById(orderId)
+    .select("to_id status service_type deliveryWorkflow.status")
+    .lean();
+  if (!order) throw new NotFoundError("Order not found");
+
+  const actor = String(actorId || "");
+  const isProvider = actor && String(order.to_id) === actor;
+  let allowed = isProvider;
+  if (!allowed && actor) {
+    allowed = Boolean(
+      await AssignOrder.exists({
+        orderId: order._id,
+        subUserDetail: actor,
+        status: { $nin: ["cancelled"] },
+      }),
+    );
+  }
+  if (!allowed) {
+    throw new ForbiddenError("This job is not assigned to you.");
+  }
+
+  if (step !== "view" && order.status !== "accepted") {
+    throw new BadRequestError(`This job is already ${order.status}.`);
+  }
+  if (
+    step === "pickup" &&
+    PICKUP_NEEDS_DELIVERY.has(order.service_type) &&
+    order.deliveryWorkflow?.status !== "delivered"
+  ) {
+    throw new BadRequestError("Complete the delivery before starting the pickup.");
+  }
+  return order;
+}
+
+/** Driver link sessions last 24 hours; reopening the link issues a new token. */
+const DRIVER_LINK_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const accountSid = process.env.TWILIO_ACCOUNT_SID;
 const authToken = process.env.TWILIO_AUTH_TOKEN;
 const serviceSid = process.env.TWILIO_SERVICE_SID;
@@ -275,14 +328,19 @@ class AssignOrderService {
         driver?.operator ||
         null;
 
-      const token = generateAccessToken({
-        _id: assignOrder?._id || subUserId,
-        subUserDetail: activeDriverDoc,
-        orderId: orderIdVal,
-        assignBy: assignByVal,
-        status: assignOrder?.status || "assigned",
-        assignOrder: true,
-      });
+      // Driver link token: ids only (no phone/email in the token) and short-lived.
+      // The driver gets a fresh one each time they open the job link.
+      const token = generateAccessToken(
+        {
+          _id: String(assignOrder?._id || subUserId),
+          subUserDetail: subUserId ? String(subUserId) : null,
+          orderId: orderIdVal ? String(orderIdVal) : null,
+          assignBy: assignByVal ? String(assignByVal) : null,
+          status: assignOrder?.status || "assigned",
+          assignOrder: true,
+        },
+        { expiresInMs: DRIVER_LINK_TOKEN_TTL_MS },
+      );
 
       return formatAssignOrderDetailsResponse(
         {
@@ -424,6 +482,15 @@ class AssignOrderService {
       throw new NotFoundError("Order not found.");
     }
 
+    // If the delivery was started through the driver workflow, it must be
+    // finished before the job can be completed (and the provider paid).
+    const deliveryStatus = updatedSession.deliveryWorkflow?.status;
+    if (["assigned", "en_route", "arrived"].includes(deliveryStatus)) {
+      throw new BadRequestError(
+        "Delivery isn't finished yet. Complete the delivery before completing the job.",
+      );
+    }
+
     // Mandatory Complete Job choice when an overage hold is on the order
     // (throws a BadRequestError with a provider-friendly message if missing).
     let overageSettlement = null;
@@ -445,6 +512,7 @@ class AssignOrderService {
       cancelation: updatedSession.cancelation,
     });
 
+    let payoutFailureReason = null;
     try {
       const alreadySettled = updatedSession.transfer === true;
 
@@ -466,19 +534,23 @@ class AssignOrderService {
               "Capture failed on assign-order completion",
               captureResult.message,
             );
+            payoutFailureReason = `Customer payment could not be captured: ${captureResult.message || "unknown"}`;
           }
         }
 
         if (captured) {
-          const transfer = await stripe.transfers.create({
-            amount: Math.round(Number(amount) * 100),
-            currency: "usd",
-            destination: updatedSession.to_id.accountId,
-            transfer_group: updatedSession._id.toString(),
-          });
+          const transfer = await stripe.transfers.create(
+            {
+              amount: Math.round(Number(amount) * 100),
+              currency: "usd",
+              destination: updatedSession.to_id.accountId,
+              transfer_group: updatedSession._id.toString(),
+              metadata: { orderId: updatedSession._id.toString(), flow: "order_payout" },
+            },
+            { idempotencyKey: payoutIdempotencyKey(updatedSession._id) },
+          );
           if (transfer.id) {
-            updatedSession.transferId = transfer.id;
-            updatedSession.transfer = true;
+            markPayoutPaid(updatedSession, transfer.id);
             await TransactionModel.create({
               user: updatedSession.to_id._id,
               order: updatedSession._id,
@@ -506,14 +578,21 @@ class AssignOrderService {
         }
       } else if (!alreadySettled) {
         updatedSession.transfer = false;
+        if (updatedSession.payment_type !== "wallet" && updatedSession.paymentId) {
+          payoutFailureReason = "The provider has no Stripe account connected.";
+        }
       }
     } catch (error) {
       logger.error("Stripe transfer failed:", error);
       updatedSession.transfer = false;
+      payoutFailureReason = error?.message || "Stripe transfer failed";
     }
     const status = "completed";
     updatedSession.status = status;
     await updatedSession.save();
+    if (payoutFailureReason && updatedSession.transfer !== true) {
+      await recordPayoutFailure(updatedSession, payoutFailureReason);
+    }
     await OrderTimeline.create({
       order: updatedSession._id,
       orderDeatil: updatedSession,
@@ -769,16 +848,21 @@ class AssignOrderService {
     }
   }
   async sendMessage(body, to) {
-    try {
-      await client.messages.create({
-        body,
-        from: "Bins App",
-        to,
-      });
-    } catch (error) {
+    // Shared sender: picks a real phone number for US/Canada (carriers there
+    // reject a name like "Bins App" as sender) and writes every SMS to SmsLog.
+    const { sendSMS } = await import("../../utils/sendSMS.js");
+    const result = await sendSMS({
+      to,
+      body,
+      type: "dispatch_alert",
+      metadata: { source: "driver_portal" },
+    });
+    if (!result?.success) {
+      const error = new Error(result?.message || "Driver SMS failed");
       logger.error(error);
       throw error;
     }
+    return result;
   }
   async getSubusers(assignBy, page = 1, limit = 10) {
     try {
@@ -2076,6 +2160,7 @@ class AssignOrderService {
    */
   async getDriverJobDetails(driverId, orderId) {
     try {
+      await assertDriverOrderAccess(driverId, orderId, { step: "view" });
       const order = await Order.findById(orderId)
         .populate([
           "user",
@@ -2104,6 +2189,9 @@ class AssignOrderService {
     { orderId, workflowType = "delivery", currentlat, currentlng },
   ) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId, {
+        step: workflowType === "pickup" ? "pickup" : "delivery",
+      });
       const order = await Order.findById(orderId)
         .populate("user")
         .populate("to_id");
@@ -2206,6 +2294,9 @@ class AssignOrderService {
     { orderId, workflowType = "delivery", currentlat, currentlng },
   ) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId, {
+        step: workflowType === "pickup" ? "pickup" : "delivery",
+      });
       const order = await Order.findById(orderId)
         .populate("user")
         .populate("to_id");
@@ -2284,6 +2375,7 @@ class AssignOrderService {
     },
   ) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId);
       const order = await Order.findById(orderId);
       if (!order) throw new NotFoundError("Order not found");
 
@@ -2292,6 +2384,9 @@ class AssignOrderService {
         : deliveryPhotos
           ? [deliveryPhotos]
           : [];
+      if (!photos.filter(Boolean).length) {
+        throw new BadRequestError("Add at least one delivery photo.");
+      }
 
       if (!order.deliveryWorkflow) order.deliveryWorkflow = {};
       const existingPhotos = order.deliveryWorkflow.deliveryPhotos || [];
@@ -2332,6 +2427,7 @@ class AssignOrderService {
    */
   async completeDelivery(driverUserId, { orderId }) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId);
       const order = await Order.findById(orderId)
         .populate("user")
         .populate("to_id")
@@ -2425,6 +2521,7 @@ class AssignOrderService {
     { orderId, issueType, notes, photos = [] },
   ) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId, { step: "pickup" });
       const order = await Order.findById(orderId)
         .populate("user")
         .populate("to_id");
@@ -2482,6 +2579,7 @@ class AssignOrderService {
     },
   ) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId, { step: "pickup" });
       const order = await Order.findById(orderId);
       if (!order) throw new NotFoundError("Order not found");
 
@@ -2491,6 +2589,9 @@ class AssignOrderService {
       const after = Array.isArray(afterPickupPhotos)
         ? afterPickupPhotos
         : [afterPickupPhotos];
+      if (![...before, ...after].filter(Boolean).length) {
+        throw new BadRequestError("Add at least one pickup photo.");
+      }
 
       if (!order.pickupWorkflow) order.pickupWorkflow = {};
       const existingBefore = order.pickupWorkflow.beforePickupPhotos || [];
@@ -2517,6 +2618,7 @@ class AssignOrderService {
    */
   async completePickup(driverUserId, { orderId }) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId, { step: "pickup" });
       const order = await Order.findById(orderId);
       if (!order) throw new NotFoundError("Order not found");
 
@@ -2567,6 +2669,7 @@ class AssignOrderService {
     },
   ) {
     try {
+      await assertDriverOrderAccess(driverUserId, orderId);
       const order = await Order.findById(orderId);
       if (!order) throw new NotFoundError("Order not found");
 

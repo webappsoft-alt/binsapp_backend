@@ -84,8 +84,9 @@ const router = express.Router();
  *       500:
  *         description: Internal server error
  */
-router.get("/renter/timeline/:id", getOrderTimeline);
 router.use(authenticate);
+// Timeline needs login; the controller also checks the caller is on the order.
+router.get("/renter/timeline/:id", getOrderTimeline);
 
 /**
  * @swagger

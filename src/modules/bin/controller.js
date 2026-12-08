@@ -32,7 +32,7 @@ export const updateBinController = async (req, res, next) => {
         }
       });
     }
-    const bin = await binService.updateBin(req.params.id, req.body);
+    const bin = await binService.updateBin(req.params.id, req.body, req.user);
     res.status(200).json({
       success: true,
       message: "Bin updated successfully",
@@ -222,7 +222,7 @@ export const verifyBinController = async (req, res, next) => {
 
 export const deleteBinController = async (req, res, next) => {
   try {
-    const bin = await binService.deleteBin(req.params.id);
+    const bin = await binService.deleteBin(req.params.id, req.user);
     res.status(200).json({
       success: true,
       message: "Bin deleted successfully",

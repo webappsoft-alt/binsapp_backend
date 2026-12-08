@@ -242,6 +242,21 @@ export async function register(input) {
     throw new BadRequestError(`Up to ${s.maxPerOrder} attendees per registration (adults + children). Contact us for larger groups.`);
   }
 
+  // One open registration per email (a group uses adults/kids on one registration).
+  const emailNorm = String(input.email || "").trim().toLowerCase();
+  if (emailNorm) {
+    const escapedEmail = emailNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const existing = await ExpoRegistration.exists({
+      email: { $regex: `^${escapedEmail}$`, $options: "i" },
+      status: { $in: ["pending", "waitlist", ...ISSUED] },
+    });
+    if (existing) {
+      throw new BadRequestError(
+        "This email is already registered. Check your inbox for your confirmation, or contact us to change your registration.",
+      );
+    }
+  }
+
   const reg = await ExpoRegistration.create({
     reference: newReference(),
     path,
@@ -266,7 +281,10 @@ export async function register(input) {
     tracking: { source: input.source || `register_${path}`, utm: input.utm || {}, referrer: input.referrer || "" },
   });
   track({ path, step: "checkout", utm: reg.tracking?.utm || {} }); // "submitted"
-  await sendReceivedEmail(reg);
+  // Don't make the visitor wait on the mail server.
+  sendReceivedEmail(reg).catch((err) =>
+    logger.warn("expo.reg_received_email_background_failed", { message: err?.message }),
+  );
   smsCustomer({
     phone: reg.phone,
     kind: "expo_registration_received",
@@ -393,7 +411,11 @@ export async function adminUpdateRegistration(id, { approve, decline, declineRea
       refId: reg.reference,
       body: `BINS APP Expo 2027: You're approved! ${reg.quantity} ${reg.quantity === 1 ? "person" : "people"} · Sat, Mar 6, 2027 · Dezerland Park Orlando. Your QR pass: ${frontendBase()}/expo/ticket/${reg.qrToken} (also emailed). Concert included.`,
     });
-    await sendApprovedEmail(reg);
+    // Email in the background: the admin gets an answer right away, and the
+    // send status (sending / sent / failed) is stored on the registration.
+    sendApprovedEmail(reg).catch((err) =>
+      logger.warn("expo.reg_approved_email_background_failed", { message: err?.message }),
+    );
   } else if (resendPass) {
     if (!ISSUED.includes(reg.status)) throw new BadRequestError("Only approved registrations can receive a QR pass.");
     if (!reg.qrToken) reg.qrToken = newToken();

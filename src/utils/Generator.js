@@ -39,9 +39,9 @@ export function generateOTP(
  * @param {Object} payload - The data to encode into the token
  * @returns {string} JWT access token
  */
-export function generateAccessToken(payload) {
+export function generateAccessToken(payload, { expiresInMs: overrideMs } = {}) {
   const secret = config.get("jwtSecret");
-  const expiresInMs = config.get("jwtAccessExpiration");
+  const expiresInMs = overrideMs || config.get("jwtAccessExpiration");
   const audience = config.get("jwtAudience");
   const issuer = config.get("jwtIssuer");
   const expiresIn = `${Math.floor(expiresInMs / 1000)}s`; // Convert to "900s" style

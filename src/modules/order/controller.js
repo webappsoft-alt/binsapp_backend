@@ -589,6 +589,21 @@ export const getOrderLiveLocation = async (req, res, next) => {
 export const getOrderTimeline = async (req, res, next) => {
   try {
     const orderId = req.params.id;
+    // Only the customer, the provider or an admin may read an order's timeline.
+    const callerId = String(req.user?._id || "");
+    const isAdminCaller = ["admin", "superadmin"].includes(req.user?.role);
+    if (!isAdminCaller) {
+      const target = mongoose.isValidObjectId(orderId)
+        ? await Order.findById(orderId).select("user to_id").lean()
+        : null;
+      const onOrder =
+        target &&
+        callerId &&
+        (String(target.user) === callerId || String(target.to_id) === callerId);
+      if (!onOrder) {
+        return res.status(404).json({ success: false, message: "Order not found" });
+      }
+    }
     // Renter endpoint = owner/operator view; rentee endpoint = customer view.
     const url = req.originalUrl || "";
     const role = url.includes("/renter/")

@@ -1,3 +1,4 @@
+import { mailTransport as sharedMailTransport } from "../../utils/mailTransport.js";
 import nodemailer from "nodemailer";
 import CenzoInquiry from "../../models/CenzoInquiry.js";
 import logger from "../../config/logger.js";
@@ -7,7 +8,9 @@ import {
 } from "./templates/cenzoEmailTemplates.js";
 
 // Reusable Nodemailer transporter for Cenzo emails
-const transporter = nodemailer.createTransport({
+const transporter = !process.env.CENZO_SMTP_HOST
+  ? sharedMailTransport // same mailbox: share the one pool
+  : nodemailer.createTransport({
   host: process.env.CENZO_SMTP_HOST || "mail.binsapp.ai",
   port: Number(process.env.CENZO_SMTP_PORT) || 587,
   secure: false,

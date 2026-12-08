@@ -212,10 +212,12 @@ export async function sendOtp(phone, hash) {
       existingUser = null;
     }
 
+    let createdForThisOtp = false;
     if (!existingUser) {
       // await assertPhoneCanReceiveSms(normalizedPhone);
       try {
         existingUser = await User.create({ phone: normalizedPhone });
+        createdForThisOtp = true;
       } catch (error) {
         if (error?.code === 11000) {
           existingUser = await findUserByPhone(normalizedPhone);
@@ -255,6 +257,12 @@ export async function sendOtp(phone, hash) {
     } else {
       result = await sendSMSOTP(normalizedPhone, hash);
       if (!result.success) {
+        // Don't leave an empty account behind when the code never went out.
+        if (createdForThisOtp) {
+          await User.deleteOne({ _id: existingUser._id, lastLogin: null }).catch((err) =>
+            logger.warn("sendOtp.cleanup_failed", { error: err?.message }),
+          );
+        }
         throwTwilioSendError(result.error);
       }
     }
@@ -297,9 +305,19 @@ function isWrongCodeResult(result) {
 
 export async function verifyOtp(fcmtoken, code, token, loginContext = null) {
   try {
-    const user = jwt.verify(token, config.get("jwtIDPrivateKey"));
+    let user;
+    try {
+      user = jwt.verify(token, config.get("jwtIDPrivateKey"));
+    } catch (tokenErr) {
+      // Bad / expired verification token is the caller's mistake (400), not a 500.
+      throw new BadRequestError(
+        tokenErr?.name === "TokenExpiredError"
+          ? "This code has expired. Please request a new one."
+          : "Invalid verification request. Please request a new code.",
+      );
+    }
 
-    const newUser = await User.findOne({ _id: user._id });
+    const newUser = await User.findOne({ _id: user?._id });
     if (!newUser) throw new NotFoundError("User not found");
 
     // Refuse while locked — the code is not even checked.

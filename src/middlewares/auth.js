@@ -59,6 +59,10 @@ export const authenticate = async (req, res, next) => {
     req.token = token;
     next();
   } catch (err) {
+    if (err instanceof ForbiddenError) {
+      // e.g. "User account is deactivated": say so instead of "invalid token".
+      return next(err);
+    }
     next(
       err.name === "TokenExpiredError"
         ? new UnauthorizedError("Session expired, please login again")

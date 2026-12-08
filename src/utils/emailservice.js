@@ -3,24 +3,7 @@ import nodemailer from "nodemailer";
 import config from "../config/env.js";
 import { applyTemplateOverride } from "./templateOverrides.js";
 
-const transporter = nodemailer.createTransport({
-  host: "mail.binsapp.ai",
-  port: 587,
-  secure: false,
-  pool: true,
-  maxConnections: 1,
-  rateLimit: 1,
-  maxMessages: 100,
-  auth: {
-    user: "info@binsapp.ai",
-    pass: "I7;jnC3s&,q-",
-  },
-  // service: "Gmail",
-  // auth: {
-  //   user: config.get("email.user"),
-  //   pass: config.get("email.pass"),
-  // },
-});
+import { mailTransport as transporter } from "./mailTransport.js";
 export const sendEmail = async (email, code) => {
   // Create a Nodemailer transporter object
 

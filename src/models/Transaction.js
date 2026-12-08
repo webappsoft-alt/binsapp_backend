@@ -22,6 +22,10 @@ const transactionSchema = new Schema({
     stripePaymentIntentId: {
         type: String,
     },
+    // true only for wallet top-up credits; used by the unique index below.
+    walletTopUp: {
+        type: Boolean,
+    },
     metadata: {
         type: Schema.Types.Mixed,
         default: {},
@@ -29,5 +33,10 @@ const transactionSchema = new Schema({
 }, {
     timestamps: true,
 });
+// One wallet credit per Stripe top-up payment.
+transactionSchema.index(
+    { stripePaymentIntentId: 1 },
+    { unique: true, partialFilterExpression: { walletTopUp: true } },
+);
 const TransactionModel = model("Transaction", transactionSchema);
 export default TransactionModel;

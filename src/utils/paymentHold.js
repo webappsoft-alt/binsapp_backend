@@ -1,6 +1,8 @@
 import Stripe from "stripe";
 import config from "../config/env.js";
 import logger from "../config/logger.js";
+import User from "../models/User.js";
+import Order from "../models/Order.js";
 import {
   PLATFORM_FEE_RATE,
   computeSplitFromLines,
@@ -12,8 +14,16 @@ const VALID_HOLD_STATUSES = new Set(["requires_capture", "succeeded"]);
 
 /**
  * Verify a PaymentIntent is in a hold-ready state (manual capture authorized).
+ *
+ * Optional checks (pass them for every booking):
+ *  - userId: the hold must belong to this user (metadata.userId or the user's Stripe customer).
+ *  - expectedAmountDollars: the hold must cover at least this price (tax may be added on top).
+ *  - checkReuse: the hold must not already be attached to another live order.
  */
-export async function verifyHold(paymentId) {
+export async function verifyHold(
+  paymentId,
+  { userId, expectedAmountDollars, checkReuse = false } = {},
+) {
   try {
     const pi = await stripe.paymentIntents.retrieve(paymentId);
     if (!VALID_HOLD_STATUSES.has(pi.status)) {
@@ -24,6 +34,70 @@ export async function verifyHold(paymentId) {
         message: `Payment hold not active (status: ${pi.status})`,
       };
     }
+
+    if (pi.metadata?.purpose === "wallet_topup") {
+      return {
+        valid: false,
+        status: pi.status,
+        paymentIntent: pi,
+        message: "This payment is a wallet top-up and can't be used for a booking.",
+      };
+    }
+
+    if (userId) {
+      const uid = String(userId);
+      let owns = pi.metadata?.userId === uid;
+      if (!owns && pi.customer) {
+        const owner = await User.findById(uid).select("cus_id").lean();
+        owns = Boolean(owner?.cus_id) && owner.cus_id === pi.customer;
+      }
+      if (!owns) {
+        logger.warn("verifyHold: payment does not belong to user", { paymentId, userId: uid });
+        return {
+          valid: false,
+          status: pi.status,
+          paymentIntent: pi,
+          message: "Payment does not belong to this account.",
+        };
+      }
+    }
+
+    if (expectedAmountDollars != null) {
+      const expectedCents = Math.round(Number(expectedAmountDollars) * 100);
+      const heldCents =
+        pi.status === "requires_capture"
+          ? Number(pi.amount_capturable || pi.amount || 0)
+          : Number(pi.amount_received || pi.amount || 0);
+      if (!Number.isFinite(expectedCents) || expectedCents <= 0 || heldCents < expectedCents) {
+        logger.warn("verifyHold: hold amount below price", {
+          paymentId,
+          heldCents,
+          expectedCents,
+        });
+        return {
+          valid: false,
+          status: pi.status,
+          paymentIntent: pi,
+          message: "Payment amount does not match the booking price.",
+        };
+      }
+    }
+
+    if (checkReuse) {
+      const usedBy = await Order.exists({
+        paymentId,
+        status: { $ne: "cancelled" },
+      });
+      if (usedBy) {
+        return {
+          valid: false,
+          status: pi.status,
+          paymentIntent: pi,
+          message: "This payment is already used for another booking.",
+        };
+      }
+    }
+
     return { valid: true, status: pi.status, paymentIntent: pi };
   } catch (error) {
     logger.error("verifyHold failed", { paymentId, error: error.message });

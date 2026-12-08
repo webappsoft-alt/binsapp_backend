@@ -517,7 +517,7 @@ app.use((err, req, res, next) => {
     body.twilio = twilio;
   }
 
-  if (process.env.NODE_ENV !== "production" && err?.stack) {
+  if (process.env.NODE_ENV === "development" && err?.stack) {
     body.stack = err.stack;
   }
 

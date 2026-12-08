@@ -79,7 +79,17 @@ async function orderInvoice(req) {
   const order = await loadOrder(req.params.id);
   assertOrderAccess(req.user, order);
   const docType = docTypeOf(req.query.type || req.body?.type);
-  const data = buildOrderInvoiceData(order, { docType });
+  // Invoice-terms orders: use the company bill's due date (net terms) so the
+  // receipt and the billing invoice never show two different dates.
+  let billingDueDate = null;
+  if (String(order.payment_type || "").toLowerCase() === "invoice") {
+    const bill = await BillingRecord.findOne({ order: order._id })
+      .sort({ createdAt: 1 })
+      .select("dueDate")
+      .lean();
+    billingDueDate = bill?.dueDate || null;
+  }
+  const data = buildOrderInvoiceData(order, { docType, billingDueDate });
   return { order, data, rendered: await renderInvoice(data) };
 }
 

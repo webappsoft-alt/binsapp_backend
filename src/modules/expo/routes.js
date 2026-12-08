@@ -14,6 +14,8 @@ const router = express.Router();
 const checkoutLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 8, standardHeaders: true, legacyHeaders: false });
 
 const registerLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
+// Cancelling a booking hold needs only its reference, so slow down guessing.
+const cancelLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
 const trackLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false });
 
 const wrap = (fn) => async (req, res, next) => {
@@ -90,7 +92,7 @@ router.get("/catalog", wrap(() => expoService.catalog()));
 router.get("/inventory", wrap(() => expoService.inventory()));
 router.post("/checkout", checkoutLimiter, validate(checkoutSchema), wrap((req) => expoService.startCheckout(req.body)));
 router.get("/booking/:reference", wrap((req) => expoService.bookingStatus(req.params.reference, req.query.session_id)));
-router.post("/booking/:reference/cancel", wrap((req) => expoService.cancelHold(req.params.reference)));
+router.post("/booking/:reference/cancel", cancelLimiter, wrap((req) => expoService.cancelHold(req.params.reference)));
 
 // free visitor registration (approval required) + QR passes
 router.post("/register", registerLimiter, validate(registerSchema), wrap((req) => reg.register(req.body)));
