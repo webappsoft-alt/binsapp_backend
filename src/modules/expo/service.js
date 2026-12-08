@@ -235,13 +235,19 @@ class ExpoService {
           metadata: { flow: "expo", bookingId: String(booking._id), reference: booking.reference },
         },
       };
+      // Try the richest set first and fall back if the Stripe account has a
+      // method turned off: Link (+ US bank transfer on large sponsorships),
+      // then card + Link, then card only.
+      const methodSets = [];
+      if (booking.kind === "sponsor" && amount >= ACH_MIN_DOLLARS) methodSets.push(["card", "link", "us_bank_account"]);
+      methodSets.push(["card", "link"]);
       let session;
-      if (booking.kind === "sponsor" && amount >= ACH_MIN_DOLLARS) {
-        // Large sponsorships: offer US bank transfer (much lower fees).
+      for (const types of methodSets) {
         try {
-          session = await stripe.checkout.sessions.create({ ...params, payment_method_types: ["card", "us_bank_account"] });
-        } catch (achErr) {
-          logger.warn("expo.checkout.ach_unavailable", { message: achErr.message });
+          session = await stripe.checkout.sessions.create({ ...params, payment_method_types: types });
+          break;
+        } catch (methodErr) {
+          logger.warn("expo.checkout.method_unavailable", { types: types.join(","), message: methodErr.message });
         }
       }
       if (!session) session = await stripe.checkout.sessions.create(params);

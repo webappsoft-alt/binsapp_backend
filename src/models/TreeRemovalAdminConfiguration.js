@@ -8,6 +8,9 @@ const treeRemovalAdminConfigurationSchema = new Schema(
     global_rules: {
       min_price_floor: { type: Number, default: 450 }, // Minimum payout
       max_instant_quote: { type: Number, default: 5000 }, // Threshold for manual review
+      // Multi-tree booking (each tree priced on its own, then summed)
+      max_trees_per_booking: { type: Number, default: 10, min: 1 }, // More → custom quote (manual review)
+      multi_tree_discount_percent: { type: Number, default: 10, min: 0, max: 90 }, // Off the 2nd tree and later
     },
 
     // 1) Height Tiers (Base Price) - Based on Document "Height base price"

@@ -91,6 +91,8 @@ export const updateJunkRemovalSchema = Joi.object({
   global_rules: Joi.object({
     min_price_floor: Joi.number().min(0).default(150).optional(),
     max_instant_quote: Joi.number().min(0).default(2500).optional(),
+    max_piles_per_booking: Joi.number().integer().min(1).max(100).optional(),
+    multi_pile_discount_percent: Joi.number().min(0).max(90).optional(),
   }).optional(),
 
   // 1) Volume Tiers (Base Price)
@@ -294,6 +296,8 @@ export const updateTreeRemovalSchema = Joi.object({
   global_rules: Joi.object({
     min_price_floor: Joi.number().min(0).default(450).optional(),
     max_instant_quote: Joi.number().min(0).default(5000).optional(),
+    max_trees_per_booking: Joi.number().integer().min(1).max(100).optional(),
+    multi_tree_discount_percent: Joi.number().min(0).max(90).optional(),
   }).optional(),
 
   // 2. Height Tiers (Base Price - Document Section 3)

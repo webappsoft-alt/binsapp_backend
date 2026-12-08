@@ -8,6 +8,9 @@ const junkRemovalAdminConfigurationSchema = new Schema(
     global_rules: {
       min_price_floor: { type: Number, default: 150 }, // Minimum payout for any job
       max_instant_quote: { type: Number, default: 2500 }, // Over this → manual review
+      // Multi-pile booking (each pile priced on its own, then summed)
+      max_piles_per_booking: { type: Number, default: 10, min: 1 }, // More → custom quote (manual review)
+      multi_pile_discount_percent: { type: Number, default: 0, min: 0, max: 90 }, // Off the 2nd pile and later
     },
 
     // 1) Volume Tiers (Base Price) — estimated cubic yards from photos

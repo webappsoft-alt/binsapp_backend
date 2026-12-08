@@ -2,6 +2,7 @@ import OpenAI from 'openai';
 import logger from '../config/logger.js';
 import env from '../config/env.js';
 import TreeRemovalAdminConfiguration from '../models/TreeRemovalAdminConfiguration.js';
+import { resolveTreeConfigForRegion } from './treeRegionConfig.js';
 
 // Lazy client — do not construct at import time or missing AI_ASSESSMENT_API_KEY
 // crashes the whole socket/API boot path (socket.js imports this module).
@@ -35,7 +36,9 @@ If images are unclear, low-lighting, or ambiguous, return lower confidence_score
  * @param {string} userRegion - Region name (default "global")
  * @returns {Object} Final quote breakdown and manual review status
  */
-export const calculateTreeRemovalQuote = (aiParsedData, adminConfig, userRegion = 'global') => {
+export const calculateTreeRemovalQuote = (aiParsedData, rawAdminConfig, userRegion = 'global') => {
+  // Use only the customer's region (City, State → State → Global) of the admin config
+  const adminConfig = resolveTreeConfigForRegion(rawAdminConfig, userRegion) || {};
   const {
     estimated_height_ft = 0,
     estimated_dbh_in = 0,
@@ -61,6 +64,10 @@ export const calculateTreeRemovalQuote = (aiParsedData, adminConfig, userRegion 
   if (matchedHeightTier?.trigger_manual_review) {
     manualReviewTriggers.push(`Tree height (${estimated_height_ft} ft) triggers manual review limit`);
   }
+  // No tier covers this height (e.g. taller than the largest tier) → base would be $0, so send to a human.
+  if (!matchedHeightTier && heightTiers.length > 0 && Number(estimated_height_ft) > 0) {
+    manualReviewTriggers.push(`Tree height (${estimated_height_ft} ft) is outside the configured height tiers — custom quote`);
+  }
 
   // B) DBH (Diameter) Add-on Fee
   const dbhTiers = adminConfig.dbh_tiers || [];
@@ -76,15 +83,15 @@ export const calculateTreeRemovalQuote = (aiParsedData, adminConfig, userRegion 
   }
 
   // C) Tree Type Multiplier
-  const typeConfig = adminConfig.type_multipliers?.[0] || {};
+  const typeConfig = adminConfig.type_multipliers || {};
   const multiplier = typeConfig[tree_type] ?? (typeConfig.standard || 1.0);
 
   // D) Access Fee
-  const accessConfig = adminConfig.access_fees?.[0] || {};
+  const accessConfig = adminConfig.access_fees || {};
   const accessAddOn = accessConfig[access_level] ?? 0;
 
   // E) Hazard Fees Calculation
-  const hazardConfig = adminConfig.hazard_fees?.[0] || {};
+  const hazardConfig = adminConfig.hazard_fees || {};
   let hazardSum = 0;
 
   hazards.forEach((hazardKey) => {
