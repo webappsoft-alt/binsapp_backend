@@ -36,6 +36,17 @@ export function parseReportRef(ref) {
 
 export function secureAccountUrl(activityId) {
   const ref = makeReportRef(activityId);
-  const base = String(config.get("frontendUrl") || "").replace(/\/$/, "");
+  const configuredBase = String(config.get("frontendUrl") || "").replace(/\/$/, "");
+  let base = configuredBase;
+  if (config.get("env") === "production") {
+    try {
+      const hostname = new URL(configuredBase).hostname;
+      if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "127.0.0.1" || hostname === "::1") {
+        base = "https://binsapp.ai";
+      }
+    } catch {
+      base = "https://binsapp.ai";
+    }
+  }
   return ref ? `${base}/secure-account?ref=${ref}` : `${base}/contact`;
 }

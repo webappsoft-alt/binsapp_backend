@@ -15,9 +15,18 @@ export const BOOTH_CATEGORIES = {
   standard: { label: "Standard Booth", size: "10×10", prefix: "B", count: 72, early_bird: 1250, standard: 1750 },
   premium: { label: "Premium Booth", size: "10×20", prefix: "P", count: 16, early_bird: 2000, standard: 2750 },
   manufacturer: { label: "Manufacturer Showcase", size: "20×20", prefix: "M", count: 10, early_bird: 4250, standard: 5500 },
-  equipment: { label: "Equipment Display", size: "Display", prefix: "E", count: 6, early_bird: 1500, standard: 2000 },
+  equipment: { label: "Equipment Showcase", size: "Multiple", prefix: "E", count: 6, early_bird: 7500, standard: 7500 },
   // Client email (final): PS1–PS6 are 10×20 Portable Sanitation booths.
   sanitation: { label: "Portable Sanitation Booth", size: "10×20", prefix: "PS", count: 6, early_bird: 2000, standard: 2750 },
+};
+
+export const EQUIPMENT_SPOTS = {
+  E1: { label: "Premier Equipment Showcase", size: "30×20", early_bird: 15000, standard: 15000 },
+  E2: { label: "Premier Equipment Showcase", size: "30×20", early_bird: 15000, standard: 15000 },
+  E3: { label: "Featured Equipment Sponsor", size: "20×20", early_bird: 10000, standard: 10000 },
+  E4: { label: "Featured Equipment Sponsor", size: "20×20", early_bird: 10000, standard: 10000 },
+  E5: { label: "Equipment Showcase Partner", size: "15×20", early_bird: 7500, standard: 7500 },
+  E6: { label: "Equipment Showcase Partner", size: "15×20", early_bird: 7500, standard: 7500 },
 };
 
 /**
@@ -61,7 +70,10 @@ export function parseBoothId(raw) {
     const n = id.slice(c.prefix.length);
     if (!/^\d+$/.test(n)) continue;
     const num = Number(n);
-    if (num >= 1 && num <= c.count) return { id: `${c.prefix}${num}`, category: c.key, ...BOOTH_CATEGORIES[c.key] };
+    if (num >= 1 && num <= c.count) {
+      const booth = { id: `${c.prefix}${num}`, category: c.key, ...BOOTH_CATEGORIES[c.key] };
+      return c.key === "equipment" ? { ...booth, ...EQUIPMENT_SPOTS[booth.id] } : booth;
+    }
   }
   return null;
 }
@@ -108,7 +120,25 @@ export function publicCatalog(phase, cfg) {
     booths: Object.fromEntries(
       Object.entries(BOOTH_CATEGORIES).map(([k, c]) => [
         k,
-        { label: c.label, size: c.size, prefix: c.prefix, count: c.count, earlyBird: c.early_bird, standard: c.standard, price: priceFor(c, phase) },
+        {
+          label: c.label,
+          size: c.size,
+          prefix: c.prefix,
+          count: c.count,
+          earlyBird: c.early_bird,
+          standard: c.standard,
+          price: priceFor(c, phase),
+          ...(k === "equipment"
+            ? {
+                spots: Object.fromEntries(
+                  Object.entries(EQUIPMENT_SPOTS).map(([id, spot]) => [
+                    id,
+                    { label: spot.label, size: spot.size, earlyBird: spot.early_bird, standard: spot.standard, price: priceFor(spot, phase) },
+                  ]),
+                ),
+              }
+            : {}),
+        },
       ]),
     ),
     sponsors: Object.fromEntries(
