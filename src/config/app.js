@@ -275,6 +275,18 @@ app.get("/operator-agreement", (req, res) => {
   res.redirect(301, `${MARKETING_SITE}/operator-agreement`);
 });
 
+app.get("/customer-orders", (req, res) => {
+  const orderId = String(req.query.orderId || "").trim();
+  const suffix = orderId ? `?orderId=${encodeURIComponent(orderId)}${req.query.action ? `&action=${encodeURIComponent(req.query.action)}` : ""}` : "";
+  res.redirect(302, `${config.get("redirectFrontendUrl")}/rentee/orders${suffix}`);
+});
+
+app.get("/owner-orders", (req, res) => {
+  const orderId = String(req.query.orderId || "").trim();
+  const suffix = orderId ? `?orderId=${encodeURIComponent(orderId)}` : "";
+  res.redirect(302, `${config.get("redirectFrontendUrl")}/renter/order${suffix}`);
+});
+
 app.get("/assign-driver", async (req, res) => {
   if (req.query.token) {
     return res.redirect(

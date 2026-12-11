@@ -9,6 +9,7 @@ import { sendNotification } from "../../utils/notifications.js";
 import Support from "../../models/Support.js";
 import { generateOTP } from "../../utils/Generator.js";
 import logger from "../../config/logger.js";
+import mongoose from "mongoose";
 import { io } from "../../socket/socket.js";
 import ActivityLog from "../../models/ActivityLog.js";
 import { parseReportRef, REPORTABLE_ACTIONS, SECURITY_REPORT_TTL_DAYS } from "../../utils/securityReport.js";
@@ -263,7 +264,10 @@ class SupportService {
 
   async getSupportById(id) {
     try {
-      const support = await Support.findById(id).populate("user").lean();
+      const query = mongoose.Types.ObjectId.isValid(id)
+        ? { _id: id }
+        : { supportId: id };
+      const support = await Support.findOne(query).populate("user").lean();
       if (!support) {
         throw new NotFoundError("Support ticket not found");
       }
