@@ -564,6 +564,13 @@ const orderSchema = new mongoose.Schema(
           sizeKey: { type: String, default: "" },
           heavy: { type: Boolean, default: false },
           authorizedAt: { type: Date, default: null },
+          // Card network deadline for this authorization (Stripe capture_before).
+          expiresAt: { type: Date, default: null },
+          // True when Stripe granted an extended (up to ~30 day) authorization.
+          extendedAuth: { type: Boolean, default: false },
+          // "base_card" = same card as the rental payment; "wallet_checkout" =
+          // separate card authorized at checkout for a wallet-paid rental.
+          source: { type: String, default: "base_card" },
           reauthCount: { type: Number, default: 0 },
           reauthFailedAt: { type: Date, default: null },
           completionMode: {

@@ -2,6 +2,8 @@ import express from "express";
 import helmet from "helmet";
 import cors from "cors";
 import { rateLimit } from "express-rate-limit";
+import { randomBytes } from "node:crypto";
+import { RedisStore } from "connect-redis";
 import logger, { httpLogger } from "./logger.js";
 import redis from "./redis.js";
 import bodyParser from "body-parser";
@@ -66,13 +68,13 @@ app.set("trust proxy", 1);
 app.use(
   session({
     secret:
-      config.get("sessionSecrate") || crypto.randomBytes(64).toString("hex"),
+      config.get("sessionSecrate") || randomBytes(64).toString("hex"),
     resave: false,
     saveUninitialized: false, // Changed for GDPR compliance
     store:
       config.get("env") === "production"
-        ? new RedisStore({ client: redisClient })
-        : null,
+        ? new RedisStore({ client: redis })
+        : undefined,
     cookie: {
       secure: false,
       secure: config.get("env") === "production",

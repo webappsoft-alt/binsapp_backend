@@ -8,6 +8,8 @@ const expoConfigSchema = new mongoose.Schema(
     pricePhase: { type: String, enum: ["early_bird", "standard"], default: "early_bird" },
     /** Turn online checkout off without taking the page down. */
     checkoutEnabled: { type: Boolean, default: true },
+    /** Keep large equipment sponsorship sales closed until the venue confirms capacity and placement. */
+    equipmentSalesEnabled: { type: Boolean, default: false },
     /**
      * Visitor registration (client: all admission is FREE, every registration
      * must be approved by admin, max 10 people per order incl. children).

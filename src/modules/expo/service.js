@@ -65,6 +65,7 @@ class ExpoService {
       ...publicCatalog(effectivePhase(cfg), cfg),
       earlyBird: earlyBirdInfo(cfg),
       checkoutEnabled: cfg.checkoutEnabled,
+      equipmentSalesEnabled: cfg.equipmentSalesEnabled === true,
       holdMinutes: HOLD_MINUTES,
       registration: publicRegistration(cfg),
     };
@@ -130,6 +131,9 @@ class ExpoService {
     if (input.kind === "booth") {
       booth = parseBoothId(input.boothId);
       if (!booth) throw new BadRequestError("Unknown booth.");
+      if (booth.category === "equipment" && cfg.equipmentSalesEnabled !== true) {
+        throw new BadRequestError("Equipment showcase reservations are not open while venue placement and capacity are being confirmed. Please submit an inquiry.");
+      }
       amount = priceFor(booth, phase);
       label = `${booth.label} ${booth.id}`;
     } else if (input.kind === "sponsor") {
@@ -540,6 +544,7 @@ class ExpoService {
         },
         prices: publicCatalog(effectivePhase(cfg), cfg),
         checkoutEnabled: cfg.checkoutEnabled,
+        equipmentSalesEnabled: cfg.equipmentSalesEnabled === true,
         sponsorLimits: { gold: cfg.sponsorLimits?.gold ?? null, supporting: cfg.sponsorLimits?.supporting ?? null },
       },
     };
@@ -560,6 +565,9 @@ class ExpoService {
     if (input.kind === "booth") {
       booth = parseBoothId(input.boothId);
       if (!booth) throw new BadRequestError("Unknown booth.");
+      if (booth.category === "equipment" && cfg.equipmentSalesEnabled !== true) {
+        throw new BadRequestError("Equipment showcase reservations are not open until venue placement and capacity are confirmed.");
+      }
       label = `${booth.label} ${booth.id}`;
       listPrice = priceFor(booth, phase);
     } else {
@@ -665,7 +673,7 @@ class ExpoService {
     return booking.toObject();
   }
 
-  async adminSetConfig({ pricePhase, checkoutEnabled, sponsorLimits, earlyBird } = {}) {
+  async adminSetConfig({ pricePhase, checkoutEnabled, equipmentSalesEnabled, sponsorLimits, earlyBird } = {}) {
     const set = {};
     if (earlyBird) {
       if (typeof earlyBird.enabled === "boolean") {
@@ -678,6 +686,7 @@ class ExpoService {
     }
     if (pricePhase) set.pricePhase = pricePhase;
     if (typeof checkoutEnabled === "boolean") set.checkoutEnabled = checkoutEnabled;
+    if (typeof equipmentSalesEnabled === "boolean") set.equipmentSalesEnabled = equipmentSalesEnabled;
     for (const k of ["gold", "supporting"]) {
       if (sponsorLimits && sponsorLimits[k] !== undefined) set[`sponsorLimits.${k}`] = sponsorLimits[k];
     }

@@ -52,6 +52,9 @@ import {
   validateCompletionChoice,
   settleOverageHold,
   quoteHold,
+  resolveWalletOverageHold,
+  releaseUnusedWalletHold,
+  ensureWalletHoldActive,
 } from "../utils/overageHold.js";
 import {
   scheduleOrderExpiry,
@@ -222,6 +225,17 @@ function releaseHoldOnFailure(callback, paymentId) {
             error: err?.message,
           }),
         );
+    }
+    return typeof callback === "function" ? callback(payload) : undefined;
+  };
+}
+
+// Wallet booking failed after the customer authorized the checkout overage
+// hold → release it (only if no order ended up using it).
+function releaseWalletHoldOnFailure(callback, overageHoldPaymentId) {
+  return (payload) => {
+    if (payload && payload.success === false && overageHoldPaymentId) {
+      releaseUnusedWalletHold(overageHoldPaymentId).catch(() => {});
     }
     return typeof callback === "function" ? callback(payload) : undefined;
   };
@@ -1293,6 +1307,7 @@ export const initSocket = (server) => {
           extraTons = 0,
           menual_review_id,
           manual_review_id,
+          overageHoldPaymentId,
         },
         callback,
       ) => {
@@ -1533,6 +1548,14 @@ export const initSocket = (server) => {
           }
           if (holdResult?.valid) {
             callback = releaseHoldOnFailure(callback, paymentId);
+          }
+          if (overageHoldPaymentId) {
+            if (resolvedPaymentType === "wallet") {
+              callback = releaseWalletHoldOnFailure(callback, overageHoldPaymentId);
+            } else {
+              // Customer switched to card/invoice after authorizing it.
+              releaseUnusedWalletHold(overageHoldPaymentId).catch(() => {});
+            }
           }
 
           const existingSearchingOrder = await Order.findOne({
@@ -1808,6 +1831,39 @@ export const initSocket = (server) => {
             };
           }
 
+          // Wallet-paid dumpster: a separate card authorization for tonnage
+          // overage must already be in place (confirmed at checkout).
+          let walletOverageHold = null;
+          if (holdQuoteSize && resolvedPaymentType === "wallet") {
+            const walletHold = await resolveWalletOverageHold({
+              userId: senderId,
+              overageHoldPaymentId,
+              size: holdQuoteSize,
+              category: categoryFinal,
+              subCategory: subCategoryFinal,
+            });
+            if (walletHold.required && !walletHold.ok) {
+              return callback({
+                success: false,
+                title: "Card Required",
+                code: walletHold.code,
+                message: walletHold.message,
+                overageHold: {
+                  amount: walletHold.quote?.amount || 0,
+                  size: holdQuoteSize,
+                  category: categoryFinal || "",
+                  subCategory: subCategoryFinal || "",
+                },
+              });
+            }
+            if (walletHold.required) {
+              walletOverageHold = walletHold.hold;
+              orderMetadata.overageHoldQuote = walletHold.quote;
+            } else if (overageHoldPaymentId) {
+              releaseUnusedWalletHold(overageHoldPaymentId).catch(() => {});
+            }
+          }
+
           // Lock the overage hold amount shown at checkout onto the order, so
           // the hold placed at accept matches what the customer was told.
           if (
@@ -1875,6 +1931,7 @@ export const initSocket = (server) => {
             driveaway: driveaway || false,
             cancelation: cancelation || false,
             ...orderTonnageFields,
+            ...(walletOverageHold ? { overageHold: walletOverageHold } : {}),
           });
 
           if (resolvedPaymentType === "invoice" && resolvedCompanyId) {
@@ -2037,6 +2094,7 @@ export const initSocket = (server) => {
           address,
           driveaway,
           cancelation,
+          overageHoldPaymentId,
         },
         callback,
       ) => {
@@ -2097,6 +2155,60 @@ export const initSocket = (server) => {
 
           const price = Number(priorOrder.price) || 0;
           let holdResult = null;
+
+          // Wallet-paid dumpster repeat: same checkout overage card hold rule.
+          let walletOverageHold = null;
+          let walletOverageQuote = null;
+          if (overageHoldPaymentId) {
+            if (resolvedPaymentType === "wallet") {
+              callback = releaseWalletHoldOnFailure(callback, overageHoldPaymentId);
+            } else {
+              releaseUnusedWalletHold(overageHoldPaymentId).catch(() => {});
+            }
+          }
+          if (resolvedPaymentType === "wallet" && serviceType === "Dumbster") {
+            let repeatHoldSize =
+              priorOrder.metadata?.overageHoldQuote?.sizeKey ||
+              priorOrder.overageHold?.sizeKey ||
+              "";
+            if (!repeatHoldSize && priorOrder.dumbster) {
+              const priorDumpster = await Dumbster.findById(
+                priorOrder.dumbster?._id || priorOrder.dumbster,
+              )
+                .select("size")
+                .lean();
+              repeatHoldSize = priorDumpster?.size || "";
+            }
+            if (repeatHoldSize) {
+              const walletHold = await resolveWalletOverageHold({
+                userId: senderId,
+                overageHoldPaymentId,
+                size: repeatHoldSize,
+                category: priorOrder.category || "",
+                subCategory: priorOrder.subCategory || "",
+              });
+              if (walletHold.required && !walletHold.ok) {
+                return callback({
+                  success: false,
+                  title: "Card Required",
+                  code: walletHold.code,
+                  message: walletHold.message,
+                  overageHold: {
+                    amount: walletHold.quote?.amount || 0,
+                    size: repeatHoldSize,
+                    category: priorOrder.category || "",
+                    subCategory: priorOrder.subCategory || "",
+                  },
+                });
+              }
+              if (walletHold.required) {
+                walletOverageHold = walletHold.hold;
+                walletOverageQuote = walletHold.quote;
+              } else if (overageHoldPaymentId) {
+                releaseUnusedWalletHold(overageHoldPaymentId).catch(() => {});
+              }
+            }
+          }
 
           if (resolvedPaymentType === "wallet") {
             const walletUser = await User.findById(senderId)
@@ -2254,6 +2366,7 @@ export const initSocket = (server) => {
                   : "pending_webhook",
             repeatOf: priorOrder._id,
             repeatTargetOwner: priorOwnerId,
+            ...(walletOverageQuote ? { overageHoldQuote: walletOverageQuote } : {}),
           };
 
           const newRequest = await Order.create({
@@ -2300,6 +2413,7 @@ export const initSocket = (server) => {
             overageEnforced: priorOrder.overageEnforced ?? false,
             status: "pending",
             to_id: null,
+            ...(walletOverageHold ? { overageHold: walletOverageHold } : {}),
           });
 
           const customerName = socket.user?.name || "a customer";
@@ -3071,14 +3185,27 @@ export const initSocket = (server) => {
               matchedOrder.user?._id?.toString() ||
               matchedOrder.user?.toString();
 
-            const debitedCustomer = await User.findOneAndUpdate(
-              {
-                _id: customerId,
-                balance: { $gte: orderPrice },
-              },
-              { $inc: { balance: -orderPrice } },
-              { new: true },
-            );
+            // The checkout overage hold must still be authorized before the
+            // wallet is debited and the order dispatched (replaced on the
+            // same card if it lapsed while the request was searching).
+            let walletHoldError = null;
+            const walletHoldCheck = await ensureWalletHoldActive(matchedOrder);
+            if (!walletHoldCheck.success) {
+              walletHoldError =
+                walletHoldCheck.message || "Overage hold could not be authorized";
+              notifyHoldFailure(matchedOrder, walletHoldError).catch(() => {});
+            }
+
+            const debitedCustomer = walletHoldError
+              ? null
+              : await User.findOneAndUpdate(
+                  {
+                    _id: customerId,
+                    balance: { $gte: orderPrice },
+                  },
+                  { $inc: { balance: -orderPrice } },
+                  { new: true },
+                );
 
             if (!debitedCustomer) {
               try {
@@ -3115,7 +3242,9 @@ export const initSocket = (server) => {
               return callback({
                 success: false,
                 title: "Payment Error",
-                message: "Insufficient wallet balance.",
+                message: walletHoldError
+                  ? "The customer's card could not be authorized for the overage hold. The order can't be dispatched yet; the customer has been asked to update their card."
+                  : "Insufficient wallet balance.",
               });
             }
 

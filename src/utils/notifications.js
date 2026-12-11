@@ -11,7 +11,9 @@ export const sendNotification = async ({
   type = "",
   title = "",
   order = "",
-  fcmtoken = "fYCyAIXQRXGHbhZxSbyAh7:APA91bGa4LrWKkY0nY1mzBYnQYBOOColXR8PgbqLkE-5UlrImgYrH31L3vj0uqWJxW87RIt4DGTbJCI7G694_ThZ0yt_7_Q50526VAA6-HM0pi23YRZfpTM",
+  // No default device: a push goes only to the recipient's own token. (A hardcoded
+  // test-device token used to be the default, sending other users' pushes there.)
+  fcmtoken = "",
   request = "",
   dustbin = "",
   noti = true,

@@ -63,10 +63,23 @@ export const initOrderExpiryWorker = (io) => {
           }
         }
 
+        // Wallet orders carry a separate checkout overage hold — release it
+        // now instead of waiting for the hourly cleanup job.
+        let overageHoldSet = {};
+        if (order.overageHold?.status === "active" && order.overageHold.paymentId) {
+          const rel = await releaseHold(order.overageHold.paymentId);
+          overageHoldSet = {
+            "overageHold.status": "released",
+            "overageHold.releasedAt": new Date(),
+            ...(rel?.success ? {} : { "overageHold.failureMessage": rel?.message || "" }),
+          };
+        }
+
         const updated = await Order.findByIdAndUpdate(
           orderId,
           {
             $set: {
+              ...overageHoldSet,
               status: "cancelled",
               "metadata.searchExpired": true,
               "metadata.searchExpiredAt": new Date(),

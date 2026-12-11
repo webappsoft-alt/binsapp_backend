@@ -53,6 +53,10 @@ const notificationSchema = new mongoose.Schema({
       "pickup_payment_required",
       "payment_failed",
       "rotations_paused",
+      // Overage card hold (utils/overageHold.js)
+      "payment_hold_failed",
+      "overage_hold_released",
+      "overage_payment_failed",
     ],
   },
   order: { type: mongoose.Schema.Types.ObjectId, ref: "Order" },

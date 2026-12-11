@@ -14,24 +14,24 @@ export const EXPO_EVENT_NAME = "BINS APP Expo — Orlando, March 6, 2027";
 export const BOOTH_CATEGORIES = {
   standard: { label: "Standard Booth", size: "10×10", prefix: "B", count: 72, early_bird: 1250, standard: 1750 },
   premium: { label: "Premium Booth", size: "10×20", prefix: "P", count: 16, early_bird: 2000, standard: 2750 },
-  manufacturer: { label: "Manufacturer Showcase", size: "20×20", prefix: "M", count: 10, early_bird: 4250, standard: 5500 },
-  equipment: { label: "Equipment Showcase", size: "Multiple", prefix: "E", count: 6, early_bird: 7500, standard: 7500 },
+  manufacturer: { label: "Featured Manufacturer Showcase", size: "20×20", prefix: "M", count: 10, early_bird: 4250, standard: 5500 },
+  equipment: { label: "Premium Equipment Showcase Sponsorship", size: "Venue footprint pending confirmation", prefix: "E", count: 6, early_bird: null, standard: null },
   // Client email (final): PS1–PS6 are 10×20 Portable Sanitation booths.
   sanitation: { label: "Portable Sanitation Booth", size: "10×20", prefix: "PS", count: 6, early_bird: 2000, standard: 2750 },
 };
 
 export const EQUIPMENT_SPOTS = {
-  E1: { label: "Premier Equipment Showcase", size: "30×20", early_bird: 15000, standard: 15000 },
-  E2: { label: "Premier Equipment Showcase", size: "30×20", early_bird: 15000, standard: 15000 },
-  E3: { label: "Featured Equipment Sponsor", size: "20×20", early_bird: 10000, standard: 10000 },
-  E4: { label: "Featured Equipment Sponsor", size: "20×20", early_bird: 10000, standard: 10000 },
-  E5: { label: "Equipment Showcase Partner", size: "15×20", early_bird: 7500, standard: 7500 },
-  E6: { label: "Equipment Showcase Partner", size: "15×20", early_bird: 7500, standard: 7500 },
+  E1: { label: "Premier Equipment Showcase", size: "Venue footprint pending confirmation", early_bird: 15000, standard: 15000 },
+  E2: { label: "Premier Equipment Showcase", size: "Venue footprint pending confirmation", early_bird: 15000, standard: 15000 },
+  E3: { label: "Featured Equipment Sponsor", size: "Venue footprint pending confirmation", early_bird: 10000, standard: 10000 },
+  E4: { label: "Featured Equipment Sponsor", size: "Venue footprint pending confirmation", early_bird: 10000, standard: 10000 },
+  E5: { label: "Equipment Showcase Partner", size: "Venue footprint pending confirmation", early_bird: 7500, standard: 7500 },
+  E6: { label: "Equipment Showcase Partner", size: "Venue footprint pending confirmation", early_bird: 7500, standard: 7500 },
 };
 
 /**
- * Sponsorship packages — final corporate pricing from the client (same price in
- * both phases), except the Pavilion which has founding / regular rates.
+ * Sponsorship packages — proposed corporate pricing (same price in both
+ * phases), except the Pavilion which has founding / regular rates.
  * - limit: fixed number that can be sold (Title 1, Platinum 2, Pavilion 1)
  * - adjustable: quantity is set by admin (ExpoConfig.sponsorLimits); null there
  *   = only limited by the booths it needs
@@ -39,8 +39,8 @@ export const EQUIPMENT_SPOTS = {
  *   sponsor picks and which is taken out of booth inventory.
  */
 export const SPONSOR_PACKAGES = {
-  title: { label: "Presenting Title Sponsor", early_bird: 50000, standard: 50000, limit: 1, area: "40×40 headline area at main entrance" },
-  platinum: { label: "Platinum Sponsor", early_bird: 25000, standard: 25000, limit: 2, area: "20×30 premium equipment / feature showcase" },
+  title: { label: "Presenting Title Sponsor", early_bird: 50000, standard: 50000, limit: 1, area: "Exclusive presenting-stage branding with BINS APP LIVE" },
+  platinum: { label: "Platinum Sponsor", early_bird: 25000, standard: 25000, limit: 2, area: "Premium feature showcase and enhanced event visibility" },
   gold: { label: "Gold Sponsor", early_bird: 15000, standard: 15000, limit: null, adjustable: true, boothCategory: "manufacturer", area: "20×20 manufacturer showcase (M1–M10)" },
   supporting: { label: "Supporting Sponsor", early_bird: 7500, standard: 7500, limit: null, adjustable: true, boothCategory: "premium", area: "10×20 premium booth (P1–P16)" },
   pavilion: { label: "Portable Sanitation Pavilion Naming Sponsor", early_bird: 10000, standard: 15000, limit: 1, area: "Pavilion naming rights + promotional benefits" },
@@ -130,6 +130,7 @@ export function publicCatalog(phase, cfg) {
           price: priceFor(c, phase),
           ...(k === "equipment"
             ? {
+                salesEnabled: cfg?.equipmentSalesEnabled === true,
                 spots: Object.fromEntries(
                   Object.entries(EQUIPMENT_SPOTS).map(([id, spot]) => [
                     id,
