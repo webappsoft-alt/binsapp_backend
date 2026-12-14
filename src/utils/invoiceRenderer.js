@@ -263,8 +263,11 @@ export function buildOrderInvoiceData(order, { docType = "invoice", billingDueDa
   }
 
   const subtotal = base + components;
-  // Sales tax actually charged at checkout (stored on the order from the Stripe hold).
-  const tax = Math.max(0, num(order.metadata?.taxAmount));
+  // Sales tax actually charged: at checkout (stored from the Stripe hold)
+  // plus any tax on the weight overage (order.overageTax).
+  const checkoutTax = Math.max(0, num(order.metadata?.taxAmount));
+  const overageTax = Math.max(0, num(order.overageTax));
+  const tax = checkoutTax + overageTax;
   const total = subtotal + tax;
   const method = String(order.payment_type || "stripe").toLowerCase();
   const dueDate = fmtDate(billingDueDate || order.start_date || order.createdAt);
@@ -284,7 +287,7 @@ export function buildOrderInvoiceData(order, { docType = "invoice", billingDueDa
     serviceAddress: order.address || "",
     items,
     subtotal: money(subtotal),
-    taxRate: tax > 0 && price > 0 ? `${((tax / price) * 100).toFixed(2)}%` : "0%",
+    taxRate: tax > 0 && subtotal > 0 ? `${((tax / subtotal) * 100).toFixed(2)}%` : "0%",
     tax: money(tax),
     discount: "",
     total: money(total),

@@ -10,6 +10,7 @@ import {
 import { generateAccessToken } from "../../utils/Generator.js";
 import Transaction from "../../models/Transaction.js";
 import Order from "../../models/Order.js";
+import { computeTax, taxBreakdownMeta } from "../../utils/tax.js";
 
 const stripe = new Stripe(config.get("stripe.secretKey"));
 class PaymentService {
@@ -20,6 +21,8 @@ class PaymentService {
       accountId,
       insurance_protection,
       cancellation_insurance,
+      driveway_insurance,
+      additional_tonnage,
       captureMethod,
       type,
       address,
@@ -70,38 +73,30 @@ class PaymentService {
 
       // Total amount to charge customer: rental amount + insurance fees
       const totalChargeAmount = amountInCents;
-      let taxAmountInCents = 0;
-      let finalTotalInCents = totalChargeAmount;
-      let calculationId = "";
-
-      const isTaxApplicable = Boolean(config.get("isTaxApplicable"));
-
-      if (isTaxApplicable && address) {
-        const calculation = await stripe.tax.calculations.create({
-          currency: "usd",
-          line_items: [
-            {
-              amount: Number(totalChargeAmount.toFixed(0)),
-              reference: "service_charge",
-              tax_behavior: "exclusive",
-            },
-          ],
-          customer_details: {
-            address: {
-              line1: address.line1 || "",
-              city: address.city || "",
-              state: address.state || "",
-              postal_code: address.zip || "",
-              country: address.country || "US",
-            },
-            address_source: "shipping",
-          },
-        });
-
-        taxAmountInCents = Number(calculation.tax_amount_exclusive) || 0;
-        finalTotalInCents = totalChargeAmount + taxAmountInCents;
-        calculationId = calculation.id || "";
-      }
+      // Sales tax per state and charge type (Admin → Tax settings). It is 0
+      // unless IS_TAX_APPLICABLE, the admin master switch, the customer's
+      // state and that charge type are all on. The total is split into its
+      // charge lines so each type can be taxed on its own.
+      const centsOf = (v) => Math.max(0, Math.round((Number(v) || 0) * 100));
+      const totalCents = Math.max(0, Math.round(totalChargeAmount));
+      const drivewayCents = centsOf(driveway_insurance);
+      const cancellationCents = centsOf(insurance_protection) + centsOf(cancellation_insurance);
+      const extraTonsCents = centsOf(additional_tonnage);
+      const rentalCents = Math.max(0, totalCents - drivewayCents - cancellationCents - extraTonsCents);
+      const tax = address
+        ? await computeTax({
+            address,
+            lines: [
+              { type: "rental", amount: rentalCents },
+              { type: "additional_tons", amount: extraTonsCents },
+              { type: "driveway_protection", amount: drivewayCents },
+              { type: "cancellation_protection", amount: cancellationCents },
+            ],
+          })
+        : { totalTax: 0, calculationId: "", lines: [], state: "", collector: null };
+      const taxAmountInCents = tax.totalTax;
+      const finalTotalInCents = totalChargeAmount + taxAmountInCents;
+      const calculationId = tax.calculationId;
 
       // Prepare the base configuration for Payment Intent
       const paymentIntentConfig = {
@@ -118,6 +113,10 @@ class PaymentService {
           flow: useDestinationCharge ? "direct_charge" : "booking_hold",
           base_price: (totalChargeAmount / 100).toFixed(2),
           tax_amount: (taxAmountInCents / 100).toFixed(2),
+          tax_state: tax.state || String(address?.state || "").toUpperCase(),
+          ...(taxAmountInCents > 0
+            ? { tax_collector: tax.collector || "", tax_breakdown: taxBreakdownMeta(tax) }
+            : {}),
         },
       };
 
@@ -140,6 +139,10 @@ class PaymentService {
         ephemeralKey: ephemeralKey.secret,
         customer: cus_id,
         paymentId: paymentIntent.id,
+        // Shown in the card form so the customer sees the tax before paying.
+        baseAmount: Number((totalChargeAmount / 100).toFixed(2)),
+        taxAmount: Number((taxAmountInCents / 100).toFixed(2)),
+        totalAmount: Number((finalTotalInCents / 100).toFixed(2)),
       };
     } catch (error) {
       console.log(error);

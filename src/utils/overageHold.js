@@ -28,23 +28,30 @@ import OverageHoldConfig, {
   HOLD_SIZE_KEYS,
 } from "../models/OverageHoldConfig.js";
 import logger from "../config/logger.js";
+import config from "../config/env.js";
 import { BadRequestError } from "./apiError.js";
 import { computeOverageCharge } from "./commercialPricing.js";
 import { notifyCommercialParties } from "./commercialNotify.js";
 import { releaseHold, captureHold, stripeClient as stripe } from "./paymentHold.js";
+import { computeTax, stateFromAddress, zipFromAddress } from "./tax.js";
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const toCents = (dollars) => Math.round(Number(dollars) * 100);
 const money = (n) => `$${Number(n || 0).toFixed(2)}`;
 
-// Ask Stripe for an extended (up to ~30 day) authorization on holds the
-// customer confirms at checkout. Only works when Stripe has enabled extended
-// authorizations on the account (IC+ pricing or on request); otherwise leave
-// this off. Off-session renewals never get an extension (card network rule).
-const EXTENDED_AUTH_ENABLED =
-  String(process.env.STRIPE_EXTENDED_AUTHORIZATION || "").toLowerCase() === "true";
+// Extended (~30 day) authorizations: card networks only grant them to holds
+// the customer confirms on-session. Since Dec 12 every hold (card and wallet)
+// is placed off-session at provider accept, so holds last about 7 days and
+// are renewed automatically. The STRIPE_EXTENDED_AUTHORIZATION flag was
+// removed with that change. Each hold's real deadline still comes from
+// Stripe (capture_before) — see authorizationWindow().
 // Renew a hold this long before its card-network deadline.
 const RENEW_BEFORE_EXPIRY_MS = 36 * 60 * 60 * 1000;
+// A card that failed renewal is retried (and the customer reminded) once a
+// day, not hourly: card networks limit retries of declined transactions.
+const RETRY_FAILED_AFTER_MS = 24 * 60 * 60 * 1000;
+// First notice + up to 3 daily reminders while the problem stays unresolved.
+const MAX_ATTENTION_NOTICES = 4;
 
 /** Deadline + extended flag from a PaymentIntent with latest_charge expanded. */
 function authorizationWindow(pi) {
@@ -151,12 +158,17 @@ function orderSize(order) {
 }
 
 /**
- * Card dumpster orders only. Wallet (already paid from balance), invoice /
- * net-terms commercial and Builder Offer orders keep their own flows.
+ * Card dumpster orders, and wallet dumpster orders whose card was checked at
+ * checkout (order.overageCard). Invoice / net-terms commercial and Builder
+ * Offer orders keep their own flows.
  */
 export function isHoldEligible(order) {
-  if (!order?.paymentId) return false;
-  if (["wallet", "invoice"].includes(order.payment_type)) return false;
+  if (order?.payment_type === "invoice") return false;
+  if (order?.payment_type === "wallet") {
+    if (!order.overageCard?.paymentMethodId) return false;
+  } else if (!order?.paymentId) {
+    return false;
+  }
   if (order.builderOffer) return false;
   if (order.companyPaymentMethod === "invoice") return false;
   const service = order.service_type || "Dumbster";
@@ -201,13 +213,40 @@ async function authorize({ customerId, paymentMethodId, amount, orderId, purpose
       } catch (_) {
         /* ignore cancel race */
       }
-      return { success: false, message: `Hold not authorized (status: ${pi.status})` };
+      return {
+        success: false,
+        code: pi.status === "requires_action" ? "authentication_required" : "not_authorized",
+        message: `Hold not authorized (status: ${pi.status})`,
+      };
     }
     return { success: true, paymentIntent: pi, ...authorizationWindow(pi) };
   } catch (error) {
     logger.error("overage hold authorization failed", { orderId: String(orderId), error: error.message });
-    return { success: false, message: error.message || "Card hold failed" };
+    // The bank wants the customer to confirm (3D Secure): off-session can't.
+    const failedPi = error?.raw?.payment_intent || error?.payment_intent;
+    if (failedPi?.id && failedPi.status && !["canceled", "succeeded"].includes(failedPi.status)) {
+      stripe.paymentIntents.cancel(failedPi.id).catch(() => {});
+    }
+    const code =
+      error?.code === "authentication_required" || failedPi?.status === "requires_action"
+        ? "authentication_required"
+        : error?.code || "card_error";
+    return { success: false, code, message: error.message || "Card hold failed" };
   }
+}
+
+/** Card for the hold: the wallet order's checked card, else the rental card. */
+async function holdCardFor(order) {
+  if (order.payment_type === "wallet") {
+    const card = order.overageCard || {};
+    let customerId = card.customerId || order.user?.cus_id || null;
+    if (!customerId) {
+      const owner = await User.findById(order.user?._id || order.user).select("cus_id").lean();
+      customerId = owner?.cus_id || null;
+    }
+    return { paymentMethodId: card.paymentMethodId || null, customerId, source: "wallet_card" };
+  }
+  return { ...(await cardFromBasePayment(order)), source: "base_card" };
 }
 
 async function cardFromBasePayment(order) {
@@ -253,7 +292,7 @@ export async function placeOverageHold(order) {
 
   let card;
   try {
-    card = await cardFromBasePayment(order);
+    card = await holdCardFor(order);
   } catch (error) {
     return { success: false, message: error.message || "Payment not found" };
   }
@@ -282,7 +321,7 @@ export async function placeOverageHold(order) {
       authorizedAt: new Date(),
       expiresAt: result.expiresAt,
       extendedAuth: result.extendedAuth,
-      source: "base_card",
+      source: card.source,
       reauthCount: 0,
     },
   };
@@ -313,25 +352,63 @@ export async function notifyHoldFailure(order, message) {
   }
 }
 
+/* ------------------------------------------------- payment attention */
+
+/** Customer order page (deep link used in notifications and emails). */
+function customerOrderLink(orderId) {
+  const base = String(config.get("frontendUrl") || "").replace(/\/+$/, "");
+  return `${base}/rentee/orders?order=${orderId}`;
+}
+
+const ATTENTION_COPY = {
+  authentication_required: {
+    title: "Please confirm your card",
+    body:
+      "Your bank needs you to confirm the temporary overage hold on your card for your active dumpster rental. Open your order and tap “Fix now” — it only takes a moment. Your rental stays active.",
+  },
+  hold_renewal_failed: {
+    title: "Card authorization needed",
+    body:
+      "We couldn't renew the temporary overage hold on your card for your active dumpster rental. Open your order and tap “Fix now” to add a card. Your rental stays active; if it isn't fixed, any overage will be charged to your card on file after pickup.",
+  },
+};
+
 /**
  * Renew holds approaching the card authorization limit. Creates a new
  * authorization on the same saved card first, then cancels the old one, so
  * the order is never left without cover by our own action.
+ *
+ * A failed renewal keeps the rental active, flags the order
+ * (order.paymentAttention) and notifies the customer (app, push, email with a
+ * "Fix now" link) and admin right away; it is retried and the customer
+ * reminded once a day (max 3 reminders) until fixed or the job is completed.
  */
 export async function reauthorizeExpiringHolds() {
-  const config = await getHoldConfig();
-  const cutoff = new Date(Date.now() - config.reauthAfterDays * 24 * 60 * 60 * 1000);
-  const renewBy = new Date(Date.now() + RENEW_BEFORE_EXPIRY_MS);
-  // Pending orders too: a wallet order's hold is placed at checkout, before a
-  // provider accepts. Holds with a known card deadline are renewed shortly
-  // before it (extended authorizations can last ~30 days); older holds without
-  // one fall back to the admin "renew after N days" setting.
+  const config_ = await getHoldConfig();
+  const now = Date.now();
+  const cutoff = new Date(now - config_.reauthAfterDays * 24 * 60 * 60 * 1000);
+  const renewBy = new Date(now + RENEW_BEFORE_EXPIRY_MS);
+  const retryBefore = new Date(now - RETRY_FAILED_AFTER_MS);
+  // Pending orders too (older wallet orders hold a checkout authorization
+  // before a provider accepts). Holds with a known card deadline are renewed
+  // shortly before it; older holds without one fall back to the admin
+  // "renew after N days" setting.
   const orders = await Order.find({
     status: { $in: ["pending", "accepted"] },
     "overageHold.status": "active",
-    $or: [
-      { "overageHold.expiresAt": { $lte: renewBy } },
-      { "overageHold.expiresAt": null, "overageHold.authorizedAt": { $lte: cutoff } },
+    $and: [
+      {
+        $or: [
+          { "overageHold.expiresAt": { $lte: renewBy } },
+          { "overageHold.expiresAt": null, "overageHold.authorizedAt": { $lte: cutoff } },
+        ],
+      },
+      {
+        $or: [
+          { "overageHold.lastReauthAttemptAt": null },
+          { "overageHold.lastReauthAttemptAt": { $lte: retryBefore } },
+        ],
+      },
     ],
   }).populate("user");
 
@@ -355,7 +432,7 @@ export async function reauthorizeExpiringHolds() {
     });
     if (result.success) {
       const oldId = hold.paymentId;
-      await Order.updateOne(
+      const res = await Order.updateOne(
         { _id: order._id, "overageHold.paymentId": oldId, "overageHold.status": "active" },
         {
           $set: {
@@ -364,38 +441,75 @@ export async function reauthorizeExpiringHolds() {
             "overageHold.expiresAt": result.expiresAt,
             "overageHold.extendedAuth": result.extendedAuth,
             "overageHold.reauthFailedAt": null,
+            "overageHold.lastReauthAttemptAt": null,
             "overageHold.failureMessage": "",
+            ...(order.paymentAttention?.active
+              ? {
+                  "paymentAttention.active": false,
+                  "paymentAttention.resolvedAt": new Date(),
+                  "paymentAttention.resolution": "renewed",
+                }
+              : {}),
           },
           $inc: { "overageHold.reauthCount": 1 },
         },
       );
-      await releaseHold(oldId);
-      renewed += 1;
-    } else {
-      failed += 1;
-      // Only alert once per failure streak.
-      const firstFailure = !hold.reauthFailedAt;
-      await Order.updateOne(
-        { _id: order._id },
-        {
-          $set: {
-            "overageHold.reauthFailedAt": hold.reauthFailedAt || new Date(),
-            "overageHold.failureMessage": result.message || "Re-authorization failed",
+      if (res.modifiedCount) {
+        await releaseHold(oldId);
+        renewed += 1;
+      } else {
+        // The order changed meanwhile (settled / fixed by the customer).
+        await releaseHold(result.paymentIntent.id);
+      }
+      continue;
+    }
+
+    failed += 1;
+    const reason =
+      result.code === "authentication_required" ? "authentication_required" : "hold_renewal_failed";
+    const attention = order.paymentAttention?.active ? order.paymentAttention : null;
+    const notifyCount = attention?.notifyCount || 0;
+    const shouldNotify = notifyCount < MAX_ATTENTION_NOTICES;
+    const nowDate = new Date();
+    await Order.updateOne(
+      { _id: order._id },
+      {
+        $set: {
+          "overageHold.reauthFailedAt": hold.reauthFailedAt || nowDate,
+          "overageHold.lastReauthAttemptAt": nowDate,
+          "overageHold.failureMessage": result.message || "Re-authorization failed",
+          paymentAttention: {
+            active: true,
+            reason,
+            since: attention?.since || nowDate,
+            message: result.message || "",
+            lastNotifiedAt: shouldNotify ? nowDate : attention?.lastNotifiedAt || null,
+            notifyCount: shouldNotify ? notifyCount + 1 : notifyCount,
+            resolvedAt: null,
+            resolution: "",
           },
         },
-      );
-      if (firstFailure) {
-        await notifyCommercialParties({
-          customer: order.user,
-          type: "payment_hold_failed",
-          title: "Card authorization needed",
-          description:
-            "We couldn't renew the temporary overage hold on your card for your active dumpster rental. Please update your payment method — any overage will be charged to your card on file after pickup.",
-          orderId: order._id.toString(),
-          metadata: { action: "overage_hold_reauth_failed", reason: result.message || "" },
-          notifyAdmin: true,
-        }).catch((err) => logger.error("reauth failure notify failed", err));
-      }
+      },
+    );
+    if (shouldNotify) {
+      const copy = ATTENTION_COPY[reason];
+      const reminder = notifyCount > 0;
+      await notifyCommercialParties({
+        customer: order.user,
+        type: "payment_hold_failed",
+        title: reminder ? `Reminder: ${copy.title.toLowerCase()}` : copy.title,
+        description: copy.body,
+        orderId: order._id.toString(),
+        customerLink: customerOrderLink(order._id),
+        metadata: {
+          action: "overage_hold_reauth_failed",
+          reason,
+          detail: result.message || "",
+          reminder: notifyCount,
+        },
+        // Admin hears about the first failure; reminders go to the customer only.
+        notifyAdmin: !reminder,
+      }).catch((err) => logger.error("reauth failure notify failed", err));
     }
   }
   return { checked: orders.length, renewed, failed };
@@ -425,6 +539,17 @@ export async function releaseHoldsOnCancelledOrders() {
     );
     released += 1;
   }
+  // A flag on a finished order has nothing left to fix.
+  await Order.updateMany(
+    { status: { $in: ["cancelled", "completed"] }, "paymentAttention.active": true },
+    {
+      $set: {
+        "paymentAttention.active": false,
+        "paymentAttention.resolvedAt": new Date(),
+        "paymentAttention.resolution": "closed",
+      },
+    },
+  );
   return { released };
 }
 
@@ -488,6 +613,33 @@ async function payProvider(order, paymentIntent, amount) {
   }
 }
 
+/**
+ * Sales tax on the weight overage (Admin → Tax settings, charge type
+ * "overage"). 0 unless switched on for the order's state. A calculation
+ * error never blocks completing the job: it is logged and no tax is added.
+ */
+async function overageTaxFor(order, overageCents) {
+  if (!(overageCents > 0)) return { tax: 0, state: "", error: "" };
+  const state = order.metadata?.taxState || stateFromAddress(order.address);
+  if (!state) return { tax: 0, state: "", error: "" };
+  try {
+    const res = await computeTax({
+      address: {
+        line1: order.address || "",
+        city: "",
+        state,
+        zip: zipFromAddress(order.address),
+        country: "US",
+      },
+      lines: [{ type: "overage", amount: overageCents }],
+    });
+    return { tax: round2(res.totalTax / 100), state, error: "", calculationId: res.calculationId || "" };
+  } catch (error) {
+    logger.error("overage tax calculation failed", { orderId: String(order._id), error: error.message });
+    return { tax: 0, state, error: error.message || "Tax calculation failed" };
+  }
+}
+
 /** True when this order still needs the provider's Complete Job choice. */
 export function requiresCompletionChoice(order) {
   return ["active", "expired"].includes(order?.overageHold?.status);
@@ -540,6 +692,13 @@ export async function settleOverageHold(order, completion, operatorId) {
 
   try {
     hold.completionMode = mode;
+    // Settling closes any open "authorization needed" flag; a failed
+    // collection is tracked by overageStatus "payment_failed" instead.
+    if (order.paymentAttention?.active) {
+      order.paymentAttention.active = false;
+      order.paymentAttention.resolvedAt = new Date();
+      order.paymentAttention.resolution = "settled";
+    }
 
     if (mode === "no_overage") {
       const rel = hold.paymentId ? await releaseHold(hold.paymentId) : { success: true };
@@ -582,10 +741,26 @@ export async function settleOverageHold(order, completion, operatorId) {
     summary.overageTons = overage.overageTons;
     summary.overageAmount = amount;
 
+    // Sales tax on the overage (0 while tax is off). The customer pays
+    // overage + tax; the provider is paid the overage only.
+    const overageTax = await overageTaxFor(order, toCents(amount));
+    order.overageTax = overageTax.tax;
+    if (overageTax.tax > 0 || overageTax.error) {
+      order.metadata = {
+        ...(order.metadata || {}),
+        overageTaxState: overageTax.state,
+        overageTaxCalculationId: overageTax.calculationId || "",
+        ...(overageTax.error ? { overageTaxError: overageTax.error } : {}),
+      };
+      order.markModified("metadata");
+    }
+    const totalDue = round2(amount + overageTax.tax);
+    summary.overageTax = overageTax.tax;
+
     let collected = 0;
     let captureIntent = null;
-    if (amount > 0 && hold.paymentId && hold.status !== "expired") {
-      const fromHold = round2(Math.min(amount, hold.amount));
+    if (totalDue > 0 && hold.paymentId && hold.status !== "expired") {
+      const fromHold = round2(Math.min(totalDue, hold.amount));
       const cap = await captureHold(hold.paymentId, { amountToCapture: fromHold });
       if (cap.success && !cap.alreadyCaptured) {
         collected = round2((cap.paymentIntent?.amount_received || toCents(fromHold)) / 100);
@@ -599,7 +774,7 @@ export async function settleOverageHold(order, completion, operatorId) {
       await releaseHold(hold.paymentId);
     }
 
-    let remaining = round2(amount - collected);
+    let remaining = round2(totalDue - collected);
     let extraIntent = null;
     if (remaining > 0) {
       let customerId = order.user?.cus_id || null;
@@ -650,18 +825,26 @@ export async function settleOverageHold(order, completion, operatorId) {
           includedTons: terms.includedTons,
           overageTons: overage.overageTons,
           overageAmount: amount,
+          overageTax: overageTax.tax,
           fromHold: hold.capturedAmount || 0,
           extraCharge: hold.extraChargeAmount || 0,
           scaleSlipImage: order.scaleSlipImage || null,
         },
       });
+      // Provider gets the overage only; any sales tax stays with BINS APP
+      // (the platform collects and files it). Tax is taken from the last
+      // dollars collected, so the overage is paid out first.
       const transferIds = [];
-      if (captureIntent && hold.capturedAmount > 0) {
-        const id = await payProvider(order, captureIntent, hold.capturedAmount);
+      const providerFromHold = round2(Math.min(hold.capturedAmount || 0, amount));
+      const providerFromExtra = round2(
+        Math.min(hold.extraChargeAmount || 0, Math.max(0, amount - providerFromHold)),
+      );
+      if (captureIntent && providerFromHold > 0) {
+        const id = await payProvider(order, captureIntent, providerFromHold);
         if (id) transferIds.push(id);
       }
-      if (extraIntent && hold.extraChargeAmount > 0) {
-        const id = await payProvider(order, extraIntent, hold.extraChargeAmount);
+      if (extraIntent && providerFromExtra > 0) {
+        const id = await payProvider(order, extraIntent, providerFromExtra);
         if (id) transferIds.push(id);
       }
       if (transferIds.length) {
@@ -671,7 +854,9 @@ export async function settleOverageHold(order, completion, operatorId) {
       }
     }
 
-    const breakdown = `Actual weight ${weight} tons · included ${terms.includedTons} tons · excess ${overage.overageTons} tons × ${money(terms.overagePerTon)}/ton = ${money(amount)}.`;
+    const breakdown =
+      `Actual weight ${weight} tons · included ${terms.includedTons} tons · excess ${overage.overageTons} tons × ${money(terms.overagePerTon)}/ton = ${money(amount)}` +
+      (overageTax.tax > 0 ? ` + sales tax ${money(overageTax.tax)} = ${money(totalDue)}.` : ".");
     const notifyMeta = {
       action: "overage_collected",
       actualWeight: weight,
@@ -679,6 +864,7 @@ export async function settleOverageHold(order, completion, operatorId) {
       overageTons: overage.overageTons,
       overagePerTon: terms.overagePerTon,
       overageAmount: amount,
+      overageTax: overageTax.tax,
       collected,
       unpaid: remaining,
       holdAmount: hold.amount,
@@ -743,13 +929,21 @@ export async function quoteHold({ size, category, subCategory }) {
 
 /* ------------------------------------------------- wallet-paid rentals */
 /*
- * Client decision (Dec 2026): a wallet-paid dumpster rental still needs a
- * real card authorization hold for tonnage overage — saving a card is not
- * enough, and no extra wallet balance is held. The customer confirms a
- * separate manual-capture PaymentIntent at checkout; it is verified when the
- * request is sent and stored as order.overageHold (source "wallet_checkout").
+ * Client decision (Dec 2026, updated Dec 12): a wallet-paid dumpster rental
+ * still needs a real card authorization hold for tonnage overage, and no
+ * extra wallet balance is held. Same timing as card rentals:
+ *   Checkout  → the customer confirms a Stripe SetupIntent: the card is
+ *               checked (3D Secure if the bank asks) and saved. No money is
+ *               held. Stored as order.overageCard when the request is sent.
+ *   Accept    → placeOverageHold() puts the hold on that card (source
+ *               "wallet_card"), before the wallet is debited.
  * From there it follows the same renew / settle / release path as card
  * orders: capture only the actual overage, release the rest.
+ *
+ * Orders created before Dec 12 hold a checkout PaymentIntent instead
+ * (source "wallet_checkout"); those keep working through
+ * ensureWalletHoldActive(). The booking still accepts such an id ("pi_…")
+ * from a browser that has the old page loaded.
  */
 
 export const OVERAGE_CARD_REQUIRED = "OVERAGE_CARD_REQUIRED";
@@ -768,47 +962,84 @@ async function ensureStripeCustomer(userId) {
 }
 
 /**
- * Create the checkout overage hold for a wallet-paid dumpster rental. The
- * amount always comes from the server-side quote, never from the client.
+ * Checkout step for a wallet-paid dumpster rental: a SetupIntent that checks
+ * and saves the card. The hold amount shown comes from the server-side quote;
+ * nothing is held until a provider accepts.
  */
 export async function createWalletOverageHoldIntent(userId, { size, category, subCategory } = {}) {
   const quote = await quoteHold({ size, category, subCategory });
   if (!quote.enabled || !(quote.amount > 0)) return { required: false, quote };
   const customerId = await ensureStripeCustomer(userId);
-  const pi = await stripe.paymentIntents.create({
-    amount: toCents(quote.amount),
-    currency: "usd",
+  const si = await stripe.setupIntents.create({
     customer: customerId,
-    capture_method: "manual",
     payment_method_types: ["card"],
-    // Lets us renew the hold and charge any overage above it off-session.
-    setup_future_usage: "off_session",
-    ...(EXTENDED_AUTH_ENABLED
-      ? { payment_method_options: { card: { request_extended_authorization: "if_available" } } }
-      : {}),
-    description: "BINS APP temporary overage hold (not a charge)",
+    // Lets us place the hold, renew it and charge overage off-session.
+    usage: "off_session",
+    description: "BINS APP card check for the temporary overage hold",
     metadata: {
       userId: String(userId),
-      flow: "overage_hold",
-      purpose: "wallet_checkout",
+      flow: "overage_card",
       sizeKey: quote.sizeKey || "",
       heavy: quote.heavy ? "true" : "false",
     },
   });
   return {
     required: true,
-    clientSecret: pi.client_secret,
-    paymentId: pi.id,
+    kind: "setup",
+    clientSecret: si.client_secret,
+    paymentId: si.id,
     amount: quote.amount,
     quote,
   };
 }
 
+/** Check the SetupIntent sent with a wallet booking (card checked at checkout). */
+async function resolveWalletOverageCard({ userId, setupIntentId, quote, fail }) {
+  let si;
+  try {
+    si = await stripe.setupIntents.retrieve(setupIntentId);
+  } catch (error) {
+    return fail("Card check not found. Please add your card again.", { code: OVERAGE_CARD_REQUIRED });
+  }
+  if (si.metadata?.flow !== "overage_card") {
+    return fail("This card check can't be used for the overage hold.");
+  }
+  if (String(si.metadata?.userId || "") !== String(userId)) {
+    logger.warn("wallet overage card: owner mismatch", { setupIntentId: si.id, userId: String(userId) });
+    return fail("This card does not belong to this account.");
+  }
+  if (si.status !== "succeeded") {
+    return fail(`Card check not finished (status: ${si.status}). Please add your card again.`, {
+      code: OVERAGE_CARD_REQUIRED,
+    });
+  }
+  const paymentMethodId =
+    typeof si.payment_method === "string" ? si.payment_method : si.payment_method?.id;
+  const customerId = typeof si.customer === "string" ? si.customer : si.customer?.id;
+  if (!paymentMethodId || !customerId) {
+    return fail("Card check is incomplete. Please add your card again.", { code: OVERAGE_CARD_REQUIRED });
+  }
+  return {
+    required: true,
+    ok: true,
+    quote,
+    card: {
+      paymentMethodId,
+      customerId,
+      setupIntentId: si.id,
+      checkedAt: new Date(),
+    },
+  };
+}
+
 /**
- * Check the overage hold sent with a wallet booking. Returns
+ * Check the card sent with a wallet booking. Returns
  *   { required:false }                          no hold needed (disabled / $0)
  *   { required:true, ok:false, code?, message } booking must be refused
- *   { required:true, ok:true, hold }            save `hold` as order.overageHold
+ *   { required:true, ok:true, card }            save `card` as order.overageCard
+ *                                               (hold is placed at accept)
+ *   { required:true, ok:true, hold }            old checkout hold ("pi_…"):
+ *                                               save `hold` as order.overageHold
  */
 export async function resolveWalletOverageHold({
   userId,
@@ -826,6 +1057,9 @@ export async function resolveWalletOverageHold({
       `A card is required for the temporary ${money(quote.amount)} overage hold on dumpster rentals, even when you pay with your wallet.`,
       { code: OVERAGE_CARD_REQUIRED },
     );
+  }
+  if (String(overageHoldPaymentId).startsWith("seti_")) {
+    return resolveWalletOverageCard({ userId, setupIntentId: overageHoldPaymentId, quote, fail });
   }
 
   let pi;
@@ -881,7 +1115,8 @@ export async function resolveWalletOverageHold({
 
 /** Release a checkout overage hold that did not end up on an order. */
 export async function releaseUnusedWalletHold(paymentId) {
-  if (!paymentId) return;
+  // A card check (SetupIntent) holds no money: nothing to release.
+  if (!paymentId || !String(paymentId).startsWith("pi_")) return;
   try {
     if (await Order.exists({ "overageHold.paymentId": paymentId })) return;
     const pi = await stripe.paymentIntents.retrieve(paymentId);
@@ -895,6 +1130,7 @@ export async function releaseUnusedWalletHold(paymentId) {
 }
 
 /**
+ * Old wallet orders only (hold placed at checkout before Dec 12).
  * At provider accept: make sure a wallet order's checkout hold is still
  * authorized. A lapsed one is replaced on the same card (off-session); if
  * that fails the caller must not dispatch. Orders without a hold (created
@@ -942,4 +1178,127 @@ export async function ensureWalletHoldActive(order) {
   hold.expiresAt = result.expiresAt;
   hold.extendedAuth = result.extendedAuth;
   return { success: true, replaced: true };
+}
+
+/* ------------------------------------------------ customer "Fix now" */
+
+/** The customer's own accepted order with an open "authorization needed" flag. */
+async function orderNeedingFix(userId, orderId) {
+  const order = await Order.findOne({ _id: orderId, user: userId }).populate("user");
+  if (!order) throw new BadRequestError("Order not found.");
+  if (order.status !== "accepted" || order.overageHold?.status !== "active") {
+    throw new BadRequestError("This order no longer needs a card update.");
+  }
+  if (!order.paymentAttention?.active) {
+    throw new BadRequestError("Your card hold for this order is already in order.");
+  }
+  return order;
+}
+
+/**
+ * Step 1: a new manual-capture hold for the same amount, confirmed by the
+ * customer on-session (new card, or 3D Secure on the same card).
+ */
+export async function createFixHoldIntent(userId, orderId) {
+  const order = await orderNeedingFix(userId, orderId);
+  const amount = Number(order.overageHold.amount) || 0;
+  if (!(amount > 0)) throw new BadRequestError("No hold amount on this order.");
+  const customerId = await ensureStripeCustomer(userId);
+  const pi = await stripe.paymentIntents.create({
+    amount: toCents(amount),
+    currency: "usd",
+    customer: customerId,
+    capture_method: "manual",
+    payment_method_types: ["card"],
+    // Renewals and any overage above the hold are charged off-session.
+    setup_future_usage: "off_session",
+    description: "BINS APP temporary overage hold (not a charge)",
+    metadata: {
+      orderId: String(order._id),
+      userId: String(userId),
+      flow: "overage_hold",
+      purpose: "customer_fix",
+    },
+  });
+  return { clientSecret: pi.client_secret, paymentId: pi.id, amount };
+}
+
+/**
+ * Step 2: check the confirmed hold, swap it into the order, release the old
+ * authorization and close the flag. Customer + admin are told it is fixed.
+ */
+export async function confirmFixHold(userId, orderId, paymentId) {
+  const order = await orderNeedingFix(userId, orderId);
+  let pi;
+  try {
+    pi = await stripe.paymentIntents.retrieve(paymentId, { expand: ["latest_charge"] });
+  } catch (_) {
+    throw new BadRequestError("Card hold not found. Please try again.");
+  }
+  const meta = pi.metadata || {};
+  if (
+    meta.flow !== "overage_hold" ||
+    meta.purpose !== "customer_fix" ||
+    meta.orderId !== String(order._id) ||
+    meta.userId !== String(userId)
+  ) {
+    throw new BadRequestError("This card hold can't be used for this order.");
+  }
+  if (pi.status !== "requires_capture") {
+    throw new BadRequestError(`The card hold was not authorized (status: ${pi.status}). Please try again.`);
+  }
+  if (Number(pi.amount_capturable || pi.amount || 0) < toCents(order.overageHold.amount)) {
+    throw new BadRequestError("The card hold amount is out of date. Please try again.");
+  }
+
+  const oldId = order.overageHold.paymentId;
+  const paymentMethodId =
+    typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
+  const { expiresAt, extendedAuth } = authorizationWindow(pi);
+  const now = new Date();
+  const res = await Order.updateOne(
+    {
+      _id: order._id,
+      status: "accepted",
+      "overageHold.status": "active",
+      "overageHold.paymentId": oldId,
+    },
+    {
+      $set: {
+        "overageHold.paymentId": pi.id,
+        "overageHold.paymentMethodId": paymentMethodId || order.overageHold.paymentMethodId,
+        "overageHold.authorizedAt": now,
+        "overageHold.expiresAt": expiresAt,
+        "overageHold.extendedAuth": extendedAuth,
+        "overageHold.reauthFailedAt": null,
+        "overageHold.lastReauthAttemptAt": null,
+        "overageHold.failureMessage": "",
+        "paymentAttention.active": false,
+        "paymentAttention.resolvedAt": now,
+        "paymentAttention.resolution": "card_updated",
+      },
+      $inc: { "overageHold.reauthCount": 1 },
+    },
+  );
+  if (!res.modifiedCount) {
+    // Settled or changed meanwhile: don't leave the new hold on the card.
+    await releaseHold(pi.id);
+    throw new BadRequestError("This order changed while you were updating your card. Please refresh.");
+  }
+  if (oldId && oldId !== pi.id) {
+    const rel = await releaseHold(oldId);
+    if (!rel.success) logger.warn("fix hold: old hold release failed", { oldId, error: rel.message });
+  }
+
+  notifyCommercialParties({
+    customer: order.user,
+    type: "overage_hold_updated",
+    title: "Card hold updated",
+    description: `Thanks — the temporary ${money(order.overageHold.amount)} overage hold for your dumpster rental is in place again. It is not a charge.`,
+    orderId: String(order._id),
+    metadata: { action: "overage_hold_fixed", paymentId: pi.id },
+    notifyAdmin: true,
+  }).catch((err) => logger.error("fix hold notify failed", err));
+
+  return { success: true, expiresAt };
 }

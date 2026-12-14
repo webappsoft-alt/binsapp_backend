@@ -44,6 +44,7 @@ import {
   getAddonFees,
   stripeClient,
 } from "../utils/paymentHold.js";
+import { stateFromAddress } from "../utils/tax.js";
 import {
   placeOverageHold,
   cancelPlacedHold,
@@ -100,6 +101,12 @@ import {
 } from "../utils/growthEngine.js";
 import { processTreeAnalysisInBackground } from "../utils/OpenAIVisionBackgroundProcessor.js";
 import { processJunkAnalysisInBackground } from "../utils/JunkRemovalVisionProcessor.js";
+import {
+  recordAiQuoteAnalysis,
+  verifyAiQuoteForBooking,
+  markAiQuotesUsed,
+  collectAiAnalysisIds,
+} from "../utils/aiQuoteAnalysis.js";
 // import ServicePayment from "../modules/services_payment/service.js";
 import { initSalesAgentSocket } from "../modules/sales_agent/socket/salesAgentSocket.js";
 import { initBuilderOfferSocket } from "../modules/builderOffer/socket.js";
@@ -210,6 +217,49 @@ async function consumeApprovedManualReview({
 }
 
 /**
+ * Junk / tree bookings: an admin-approved review wins. Without one, the job
+ * must match the server's saved AI quote, and that quote must not need review.
+ * Returns the AI quote ids used (array), or false after answering the callback.
+ */
+async function checkAiJobBooking({
+  userId,
+  reviewId,
+  callback,
+  price,
+  serviceType,
+  aiAnalysisIds,
+  metadata,
+}) {
+  if (reviewId) {
+    const ok = await consumeApprovedManualReview({
+      userId,
+      reviewId,
+      callback,
+      price,
+      serviceType,
+    });
+    return ok ? [] : false;
+  }
+  const check = await verifyAiQuoteForBooking({
+    userId,
+    serviceType,
+    price,
+    aiAnalysisIds,
+    metadata,
+  });
+  if (!check.ok) {
+    callback({
+      success: false,
+      title: check.title,
+      code: check.code,
+      message: check.message,
+    });
+    return false;
+  }
+  return check.ids;
+}
+
+/**
  * After a card hold was checked, wrap the socket callback so that any failed
  * answer releases the hold, unless an order was already created with it.
  * Stops "no provider found" bookings from leaving money held on the card.
@@ -232,6 +282,22 @@ function releaseHoldOnFailure(callback, paymentId) {
 
 // Wallet booking failed after the customer authorized the checkout overage
 // hold → release it (only if no order ended up using it).
+/** Card checkout tax lines from PaymentIntent metadata: [[type, amount, tax]] in cents. */
+function parseTaxBreakdown(raw) {
+  try {
+    const rows = JSON.parse(raw || "[]");
+    return Array.isArray(rows)
+      ? rows.map(([type, amount, tax]) => ({
+          type: String(type),
+          amount: Number(amount) / 100,
+          tax: Number(tax) / 100,
+        }))
+      : [];
+  } catch (_) {
+    return [];
+  }
+}
+
 function releaseWalletHoldOnFailure(callback, overageHoldPaymentId) {
   return (payload) => {
     if (payload && payload.success === false && overageHoldPaymentId) {
@@ -710,10 +776,21 @@ export const initSocket = (server) => {
           `✅ [Socket: analyze-tree-job] Successfully processed tree analysis result: ${JSON.stringify(analysisResult, null, 2) || "N/A"}`,
         );
 
+        // Keep the server's own copy so the booking can be checked later.
+        const savedTree = await recordAiQuoteAnalysis({
+          userId: socket.user?._id,
+          serviceType: "Tree Removal",
+          imageUrls,
+          region,
+          result: analysisResult,
+        });
+        const treeAnalysisId = savedTree?._id ? String(savedTree._id) : null;
+
         const responsePayload = {
           success: true,
           userId: socket.user._id.toString() || null,
-          data: analysisResult,
+          analysisId: treeAnalysisId,
+          data: analysisResult ? { ...analysisResult, analysisId: treeAnalysisId } : analysisResult,
           timestamp: new Date().toISOString(),
         };
 
@@ -782,10 +859,20 @@ export const initSocket = (server) => {
           `✅ [Socket: analyze-junk-job] Successfully processed junk analysis: ${JSON.stringify(analysisResult, null, 2) || "N/A"}`,
         );
 
+        const savedJunk = await recordAiQuoteAnalysis({
+          userId: socket.user?._id,
+          serviceType: "Junk Removal",
+          imageUrls,
+          region,
+          result: analysisResult,
+        });
+        const junkAnalysisId = savedJunk?._id ? String(savedJunk._id) : null;
+
         const responsePayload = {
           success: true,
           userId: socket.user._id.toString() || null,
-          data: analysisResult,
+          analysisId: junkAnalysisId,
+          data: analysisResult ? { ...analysisResult, analysisId: junkAnalysisId } : analysisResult,
           timestamp: new Date().toISOString(),
         };
 
@@ -1308,6 +1395,7 @@ export const initSocket = (server) => {
           menual_review_id,
           manual_review_id,
           overageHoldPaymentId,
+          aiAnalysisIds,
         },
         callback,
       ) => {
@@ -1627,12 +1715,14 @@ export const initSocket = (server) => {
               });
             }
           } else if (service_type === "Junk Removal") {
-            const junkReviewOk = await consumeApprovedManualReview({
+            const junkReviewOk = await checkAiJobBooking({
               userId: socket.user._id,
               reviewId,
               callback,
               price: authoritativePrice,
               serviceType: "Junk Removal",
+              aiAnalysisIds,
+              metadata,
             });
             if (!junkReviewOk) return;
 
@@ -1655,12 +1745,14 @@ export const initSocket = (server) => {
           } else if (service_type === "Tree Removal") {
             const userLng = location.coordinates[0];
             const userLat = location.coordinates[1];
-            const treeReviewOk = await consumeApprovedManualReview({
+            const treeReviewOk = await checkAiJobBooking({
               userId: socket.user._id,
               reviewId,
               callback,
               price: authoritativePrice,
               serviceType: "Tree Removal",
+              aiAnalysisIds,
+              metadata,
             });
             if (!treeReviewOk) return;
             const milesToMeters = 1609.34;
@@ -1756,6 +1848,20 @@ export const initSocket = (server) => {
               Number(holdResult?.paymentIntent?.metadata?.tax_amount) || 0,
             taxCalculationId:
               holdResult?.paymentIntent?.metadata?.tax_calculation_id || "",
+            // State the tax settings used (also used for tax on overage).
+            taxState:
+              holdResult?.paymentIntent?.metadata?.tax_state ||
+              stateFromAddress(address) ||
+              "",
+            ...(holdResult?.paymentIntent?.metadata?.tax_breakdown
+              ? {
+                  taxCollector:
+                    holdResult.paymentIntent.metadata.tax_collector || "",
+                  taxBreakdown: parseTaxBreakdown(
+                    holdResult.paymentIntent.metadata.tax_breakdown,
+                  ),
+                }
+              : {}),
             ...(commercialQuote
               ? {
                   quoteSource: commercialQuote.source,
@@ -1831,9 +1937,10 @@ export const initSocket = (server) => {
             };
           }
 
-          // Wallet-paid dumpster: a separate card authorization for tonnage
-          // overage must already be in place (confirmed at checkout).
+          // Wallet-paid dumpster: the card for the tonnage overage hold must
+          // be checked at checkout. The hold itself is placed at accept.
           let walletOverageHold = null;
+          let walletOverageCard = null;
           if (holdQuoteSize && resolvedPaymentType === "wallet") {
             const walletHold = await resolveWalletOverageHold({
               userId: senderId,
@@ -1857,7 +1964,8 @@ export const initSocket = (server) => {
               });
             }
             if (walletHold.required) {
-              walletOverageHold = walletHold.hold;
+              walletOverageHold = walletHold.hold || null;
+              walletOverageCard = walletHold.card || null;
               orderMetadata.overageHoldQuote = walletHold.quote;
             } else if (overageHoldPaymentId) {
               releaseUnusedWalletHold(overageHoldPaymentId).catch(() => {});
@@ -1932,7 +2040,18 @@ export const initSocket = (server) => {
             cancelation: cancelation || false,
             ...orderTonnageFields,
             ...(walletOverageHold ? { overageHold: walletOverageHold } : {}),
+            ...(walletOverageCard ? { overageCard: walletOverageCard } : {}),
           });
+
+          if (
+            !reviewId &&
+            (service_type === "Junk Removal" || service_type === "Tree Removal")
+          ) {
+            await markAiQuotesUsed(
+              collectAiAnalysisIds({ aiAnalysisIds, metadata }),
+              newRequest._id,
+            );
+          }
 
           if (resolvedPaymentType === "invoice" && resolvedCompanyId) {
             try {
@@ -2158,6 +2277,7 @@ export const initSocket = (server) => {
 
           // Wallet-paid dumpster repeat: same checkout overage card hold rule.
           let walletOverageHold = null;
+          let walletOverageCard = null;
           let walletOverageQuote = null;
           if (overageHoldPaymentId) {
             if (resolvedPaymentType === "wallet") {
@@ -2202,7 +2322,8 @@ export const initSocket = (server) => {
                 });
               }
               if (walletHold.required) {
-                walletOverageHold = walletHold.hold;
+                walletOverageHold = walletHold.hold || null;
+                walletOverageCard = walletHold.card || null;
                 walletOverageQuote = walletHold.quote;
               } else if (overageHoldPaymentId) {
                 releaseUnusedWalletHold(overageHoldPaymentId).catch(() => {});
@@ -2414,6 +2535,7 @@ export const initSocket = (server) => {
             status: "pending",
             to_id: null,
             ...(walletOverageHold ? { overageHold: walletOverageHold } : {}),
+            ...(walletOverageCard ? { overageCard: walletOverageCard } : {}),
           });
 
           const customerName = socket.user?.name || "a customer";
@@ -3185,14 +3307,32 @@ export const initSocket = (server) => {
               matchedOrder.user?._id?.toString() ||
               matchedOrder.user?.toString();
 
-            // The checkout overage hold must still be authorized before the
-            // wallet is debited and the order dispatched (replaced on the
-            // same card if it lapsed while the request was searching).
+            // Overage hold before the wallet is debited and the order is
+            // dispatched. New orders: place it now on the card checked at
+            // checkout (order.overageCard). Older orders already hold a
+            // checkout authorization: make sure it is still valid (replaced
+            // on the same card if it lapsed while the request was searching).
             let walletHoldError = null;
-            const walletHoldCheck = await ensureWalletHoldActive(matchedOrder);
-            if (!walletHoldCheck.success) {
-              walletHoldError =
-                walletHoldCheck.message || "Overage hold could not be authorized";
+            let placedWalletHold = null;
+            if (
+              matchedOrder.overageCard?.paymentMethodId &&
+              !matchedOrder.overageHold?.paymentId
+            ) {
+              const walletHoldResult = await placeOverageHold(matchedOrder);
+              if (!walletHoldResult.success) {
+                walletHoldError =
+                  walletHoldResult.message || "Overage hold could not be authorized";
+              } else if (walletHoldResult.hold) {
+                placedWalletHold = walletHoldResult.hold;
+              }
+            } else {
+              const walletHoldCheck = await ensureWalletHoldActive(matchedOrder);
+              if (!walletHoldCheck.success) {
+                walletHoldError =
+                  walletHoldCheck.message || "Overage hold could not be authorized";
+              }
+            }
+            if (walletHoldError) {
               notifyHoldFailure(matchedOrder, walletHoldError).catch(() => {});
             }
 
@@ -3208,6 +3348,8 @@ export const initSocket = (server) => {
                 );
 
             if (!debitedCustomer) {
+              // Balance too low: give back the hold placed a moment ago.
+              if (placedWalletHold) await cancelPlacedHold(placedWalletHold);
               try {
                 if (
                   (serviceType === "Dumbster" ||
@@ -3326,8 +3468,10 @@ export const initSocket = (server) => {
               matchedOrder.transfer = true;
               if (!matchedOrder.metadata) matchedOrder.metadata = {};
               matchedOrder.metadata.paymentHoldStatus = "wallet_settled";
+              if (placedWalletHold) matchedOrder.overageHold = placedWalletHold;
               await matchedOrder.save();
             } catch (walletSettleErr) {
+              if (placedWalletHold) await cancelPlacedHold(placedWalletHold);
               // Best-effort reversal of every balance change applied above so a
               // failed settlement never leaves the wallet ledger out of balance.
               await User.findByIdAndUpdate(customerId, {

@@ -535,6 +535,8 @@ const orderSchema = new mongoose.Schema(
     },
     overageTons: { type: Number, default: 0 },
     overageAmount: { type: Number, default: 0 },
+    // Sales tax added on top of the overage (0 while tax is off). See utils/tax.js.
+    overageTax: { type: Number, default: 0 },
     overageStatus: {
       type: String,
       enum: ["none", "may_apply", "billed", "waived", "collected", "payment_failed"],
@@ -573,6 +575,9 @@ const orderSchema = new mongoose.Schema(
           source: { type: String, default: "base_card" },
           reauthCount: { type: Number, default: 0 },
           reauthFailedAt: { type: Date, default: null },
+          // Last failed renewal attempt; a failed card is retried once a day
+          // (not hourly) to respect card-network retry limits.
+          lastReauthAttemptAt: { type: Date, default: null },
           completionMode: {
             type: String,
             enum: ["no_overage", "overage", null],
@@ -585,6 +590,45 @@ const orderSchema = new mongoose.Schema(
           releasedAt: { type: Date, default: null },
           settledAt: { type: Date, default: null },
           failureMessage: { type: String, default: "" },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    // Overage hold could not be renewed (or needs the customer's bank
+    // authentication). The rental stays active; the customer is asked to fix
+    // it from the order page. See utils/overageHold.js.
+    paymentAttention: {
+      type: new mongoose.Schema(
+        {
+          active: { type: Boolean, default: false },
+          reason: {
+            type: String,
+            enum: ["hold_renewal_failed", "authentication_required", null],
+            default: null,
+          },
+          since: { type: Date, default: null },
+          message: { type: String, default: "" },
+          lastNotifiedAt: { type: Date, default: null },
+          notifyCount: { type: Number, default: 0 },
+          resolvedAt: { type: Date, default: null },
+          // "card_updated" | "renewed" | "settled" | "closed"
+          resolution: { type: String, default: "" },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    // Wallet-paid dumpster rental: card checked and saved at checkout
+    // (Stripe SetupIntent, no money held). The overage hold is placed on this
+    // card when the provider accepts. See utils/overageHold.js.
+    overageCard: {
+      type: new mongoose.Schema(
+        {
+          paymentMethodId: { type: String, default: null },
+          customerId: { type: String, default: null },
+          setupIntentId: { type: String, default: null },
+          checkedAt: { type: Date, default: null },
         },
         { _id: false },
       ),
@@ -725,6 +769,7 @@ orderSchema.index({ location: "2dsphere" });
 orderSchema.index({ to_id: 1, createdAt: -1 });
 orderSchema.index({ to_id: 1, status: 1 });
 orderSchema.index({ status: 1, _id: -1 });
+orderSchema.index({ "paymentAttention.active": 1 }, { sparse: true });
 orderSchema.index({ user: 1, _id: -1 });
 orderSchema.index({ to_id: 1, _id: -1 });
 orderSchema.index({ orderNumber: 1 });

@@ -455,6 +455,9 @@ export const adminOrder = async (req, res, next) => {
     if (status === "deleted") {
       // Orders → Deleted tab: soft-deleted orders only.
       query.isDeleted = true;
+    } else if (status === "payment_attention") {
+      // Orders → "Payment attention": overage hold renewal failed / needs 3DS.
+      query["paymentAttention.active"] = true;
     } else if (status) {
       query.status = status;
     }
@@ -506,10 +509,35 @@ export const adminOrder = async (req, res, next) => {
       parseInt(limit) || 10,
       PRICING_ROLES.ADMIN,
     );
+
+    // One customer's / provider's page: real per-status counts from the
+    // orders themselves (the stored user counters are only kept for providers).
+    let statusCounts;
+    if (customerId || ownerId) {
+      const base = {};
+      if (customerId && mongoose.isValidObjectId(customerId)) {
+        base.user = new mongoose.Types.ObjectId(String(customerId));
+      }
+      if (ownerId && mongoose.isValidObjectId(ownerId)) {
+        base.to_id = new mongoose.Types.ObjectId(String(ownerId));
+      }
+      if (Object.keys(base).length > 0) {
+        const rows = await Order.aggregate([
+          { $match: base },
+          { $group: { _id: "$status", n: { $sum: 1 } } },
+        ]);
+        statusCounts = { total: 0 };
+        for (const r of rows) {
+          statusCounts[String(r._id || "unknown")] = r.n;
+          statusCounts.total += r.n;
+        }
+      }
+    }
+
     res.status(200).json({
       success: true,
       message: "Orders fetched successfully",
-      data: orders,
+      data: statusCounts ? { ...orders, statusCounts } : orders,
     });
   } catch (error) {
     next(error);

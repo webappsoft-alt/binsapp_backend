@@ -8,6 +8,9 @@ export const createPaymentSchema = Joi.object({
   accountId: Joi.string().optional(),
   insurance_protection: Joi.number().optional(),
   cancellation_insurance: Joi.number().optional(),
+  // Used only to split the total into tax lines (see utils/tax.js).
+  driveway_insurance: Joi.number().min(0).optional(),
+  additional_tonnage: Joi.number().min(0).optional(),
   address: isTaxApplicable
     ? Joi.object({
         line1: Joi.string().required(),

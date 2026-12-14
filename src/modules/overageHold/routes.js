@@ -8,6 +8,8 @@ import {
   updateHoldConfig,
   quoteHold,
   createWalletOverageHoldIntent,
+  createFixHoldIntent,
+  confirmFixHold,
 } from "../../utils/overageHold.js";
 
 const router = express.Router();
@@ -54,6 +56,33 @@ router.post("/wallet-intent", authenticate, validate(walletIntentSchema), async 
     res.status(200).json({ success: true, message: "Overage hold", data });
   } catch (error) {
     next(error);
+  }
+});
+
+// Customer "Fix now": renew the overage hold on-session (new card or 3D
+// Secure) after an automatic renewal failed. Owner of the order only.
+const orderIdParam = Joi.object({ orderId: Joi.string().hex().length(24).required() });
+const fixConfirmSchema = Joi.object({ paymentId: Joi.string().pattern(/^pi_/).max(255).required() });
+
+router.post("/:orderId/fix", authenticate, async (req, res, next) => {
+  try {
+    const { error } = orderIdParam.validate(req.params);
+    if (error) return res.status(400).json({ success: false, message: "Invalid order id" });
+    const data = await createFixHoldIntent(req.user._id, req.params.orderId);
+    res.status(200).json({ success: true, message: "Card hold", data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:orderId/fix/confirm", authenticate, validate(fixConfirmSchema), async (req, res, next) => {
+  try {
+    const { error } = orderIdParam.validate(req.params);
+    if (error) return res.status(400).json({ success: false, message: "Invalid order id" });
+    const data = await confirmFixHold(req.user._id, req.params.orderId, req.body.paymentId);
+    res.status(200).json({ success: true, message: "Card hold updated", data });
+  } catch (err) {
+    next(err);
   }
 });
 

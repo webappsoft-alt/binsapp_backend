@@ -3,6 +3,7 @@ import { logger } from "../../config/logger.js";
 import { normalizeSalesServiceType } from "../../models/SalesLead.js";
 import { processJunkAnalysisInBackground } from "../../utils/JunkRemovalVisionProcessor.js";
 import { processTreeAnalysisInBackground } from "../../utils/OpenAIVisionBackgroundProcessor.js";
+import { recordAiQuoteAnalysis } from "../../utils/aiQuoteAnalysis.js";
 import {
   getCachedOrFetchEmbedding,
   retrieveRelevantKnowledge,
@@ -154,6 +155,11 @@ export async function orchestrateSalesConversation({
       try {
         logger.info(`[SalesAgent] Executing AI Vision analysis on ${photosList.length} Junk Removal images for session ${sessionId}...`);
         const analysis = await processJunkAnalysisInBackground(photosList.slice(0, 5), region);
+        if (analysis) {
+          // Server copy of the quote, so the booking it leads to can be checked.
+          const saved = await recordAiQuoteAnalysis({ serviceType: "Junk Removal", imageUrls: photosList.slice(0, 5), region, result: analysis, source: "sales_agent", sessionId: String(sessionId || "") });
+          if (saved?._id) analysis.analysisId = String(saved._id);
+        }
         if (analysis?.ai_detection) {
           const confidence = Number(analysis.ai_detection.confidence_score ?? 100);
           if (confidence < 50) {
@@ -193,6 +199,10 @@ export async function orchestrateSalesConversation({
       try {
         logger.info(`[SalesAgent] Executing AI Vision analysis on ${photosList.length} Tree Service images for session ${sessionId}...`);
         const analysis = await processTreeAnalysisInBackground(photosList.slice(0, 5), region);
+        if (analysis) {
+          const saved = await recordAiQuoteAnalysis({ serviceType: "Tree Removal", imageUrls: photosList.slice(0, 5), region, result: analysis, source: "sales_agent", sessionId: String(sessionId || "") });
+          if (saved?._id) analysis.analysisId = String(saved._id);
+        }
         if (analysis?.ai_detection) {
           const confidence = Number(analysis.ai_detection.confidence_score ?? 100);
           if (confidence < 50) {
