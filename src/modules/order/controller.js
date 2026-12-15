@@ -158,6 +158,38 @@ export const renterStats = async (req, res, next) => {
   }
 };
 
+/**
+ * Customer Orders page tab counts: per service and per status.
+ * Same owner rule as renteeOrder (query.user = the customer).
+ * -> { services: { all|dumpster|tree|junk|porta: { all, pending, accepted, completed, cancelled } } }
+ */
+export const renteeOrderCounts = async (req, res, next) => {
+  try {
+    const rows = await Order.aggregate([
+      { $match: { user: new mongoose.Types.ObjectId(String(req.user._id)), isDeleted: { $ne: true } } },
+      { $group: { _id: { s: "$service_type", st: "$status" }, n: { $sum: 1 } } },
+    ]);
+    const KEY = { Dumbster: "dumpster", "Tree Removal": "tree", "Junk Removal": "junk", "Porta Potty": "porta" };
+    const blank = () => ({ all: 0, pending: 0, accepted: 0, completed: 0, cancelled: 0 });
+    const services = { all: blank(), dumpster: blank(), tree: blank(), junk: blank(), porta: blank() };
+    for (const r of rows) {
+      const st = r._id?.st;
+      if (!["pending", "accepted", "completed", "cancelled"].includes(st)) continue;
+      const targets = [services.all];
+      const k = KEY[r._id?.s];
+      if (k) targets.push(services[k]);
+      for (const t of targets) {
+        t[st] += r.n;
+        // "All" tab = pending + active + completed (same as the list API)
+        if (st !== "cancelled") t.all += r.n;
+      }
+    }
+    res.status(200).json({ success: true, data: { services } });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const renteeOrder = async (req, res, next) => {
   try {
     const userId = req.user._id;

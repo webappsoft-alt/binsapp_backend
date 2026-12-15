@@ -2182,6 +2182,7 @@ import {
 } from "./broadcasts.controller.js";
 import { lookupCommercialLeads, getCommercialLeadDetail } from "./commercialLeadDetail.controller.js";
 import { getChatDirectory } from "./chatDirectory.controller.js";
+import { getUserStripe } from "./userStripe.controller.js";
 import { getOwnerLeads } from "./ownerLeads.controller.js";
 import { listAttachments, getAttachment } from "./attachments.controller.js";
 import { getServiceRequestDetail } from "./serviceRequestDetail.controller.js";
@@ -2246,6 +2247,8 @@ router.put("/notification-settings", authenticate, admin, updateNotificationSett
 
 // Admin chat: one paginated list of conversations + everyone the admin can message
 router.get("/chat-directory", authenticate, admin, getChatDirectory);
+// Customer / owner details: saved Stripe cards + Stripe Connect account and business details
+router.get("/users/:id/stripe", authenticate, admin, getUserStripe);
 router.get("/owners/:id/leads", authenticate, admin, getOwnerLeads);
 
 // Attachments library: every uploaded file, who uploaded it and for which service

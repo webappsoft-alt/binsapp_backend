@@ -9,6 +9,13 @@ import {
   getTransactionsController,
   createTopUpPaymentController,
 } from "./controller.js";
+import {
+  getCardsController,
+  createCardSetupController,
+  setCardPrefsController,
+  removeCardController,
+} from "./cards.js";
+import { getPaymentActivityController } from "./activity.js";
 import { authenticate, admin } from "../../middlewares/auth.js";
 import { validate } from "../../middlewares/validate.js";
 const router = express.Router();
@@ -401,5 +408,14 @@ router.get("/transactions", getTransactionsController);
  *         description: Internal server error
  */
 router.post("/topup", createTopUpPaymentController);
+
+// My cards: list saved cards, add one ($0 check), pick payment / hold card, remove.
+router.get("/cards", getCardsController);
+router.post("/cards/setup", createCardSetupController);
+router.put("/cards/preferences", setCardPrefsController);
+router.delete("/cards/:cardId", removeCardController);
+
+// Payment activity: holds, charges, releases (with reason), refunds, wallet top-ups.
+router.get("/activity", getPaymentActivityController);
 
 export default router;

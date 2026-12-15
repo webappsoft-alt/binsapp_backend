@@ -63,6 +63,13 @@ const userSchema = new mongoose.Schema(
     currentlng: Number,
     profilePicture: String,
     cus_id: { type: String, default: null, index: true },
+    // Saved Stripe cards the customer picked (ids of cards on `cus_id`).
+    // paymentCardId: pays for orders. holdCardId: the overage (extra weight) hold.
+    // Both can be the same card.
+    cardPrefs: {
+      paymentCardId: { type: String, default: null },
+      holdCardId: { type: String, default: null },
+    },
     accountId: { type: String, default: null, index: true },
     pendingCount: {
       type: Number,

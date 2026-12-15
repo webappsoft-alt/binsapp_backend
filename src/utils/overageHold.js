@@ -235,8 +235,31 @@ async function authorize({ customerId, paymentMethodId, amount, orderId, purpose
   }
 }
 
-/** Card for the hold: the wallet order's checked card, else the rental card. */
+/**
+ * The card the customer picked for holds (My cards → "Hold card"), if it is
+ * still saved on their Stripe customer. null → use the old rules below.
+ */
+async function preferredHoldCard(order) {
+  const ownerId = order.user?._id || order.user;
+  if (!ownerId) return null;
+  const owner = await User.findById(ownerId).select("cus_id cardPrefs").lean();
+  const pmId = owner?.cardPrefs?.holdCardId;
+  if (!pmId || !owner?.cus_id) return null;
+  try {
+    const pm = await stripe.paymentMethods.retrieve(pmId);
+    const pmCustomer = typeof pm.customer === "string" ? pm.customer : pm.customer?.id;
+    if (pmCustomer !== owner.cus_id) return null;
+    return { paymentMethodId: pm.id, customerId: owner.cus_id, source: "hold_card" };
+  } catch (error) {
+    logger.warn("preferredHoldCard lookup failed", { orderId: String(order._id), error: error.message });
+    return null;
+  }
+}
+
+/** Card for the hold: the customer's chosen hold card, else the wallet order's checked card, else the rental card. */
 async function holdCardFor(order) {
+  const preferred = await preferredHoldCard(order);
+  if (preferred) return preferred;
   if (order.payment_type === "wallet") {
     const card = order.overageCard || {};
     let customerId = card.customerId || order.user?.cus_id || null;

@@ -177,6 +177,16 @@ async function relatedForOrders(orders) {
  * person (name / email / phone) or an order code, everything linked to it is pulled in
  * too — so searching a phone number shows that user's orders, chats, tickets & invoices.
  */
+/** cus_… / acct_… typed in search → match the user's Stripe customer or Connect account. */
+function stripeIdFilters(q) {
+  const id = String(q || "").trim();
+  if (!/^(cus|acct)_[A-Za-z0-9]{3,}$/.test(id)) return [];
+  const prefix = new RegExp(`^${id}`);
+  return id.startsWith("cus_")
+    ? [{ cus_id: id }, { cus_id: prefix }]
+    : [{ accountId: id }, { accountId: prefix }];
+}
+
 export async function searchAdminRecords(rawQuery) {
   const q = String(rawQuery || "").trim().slice(0, 80);
   const empty = {
@@ -239,6 +249,8 @@ export async function searchAdminRecords(rawQuery) {
     User.find({
       $or: [
         ...byId,
+        // Stripe ids: customer (cus_…) and Connect account (acct_…), whole or the start of one.
+        ...stripeIdFilters(q),
         { name: rx },
         { comp_name: rx },
         { email: rx },

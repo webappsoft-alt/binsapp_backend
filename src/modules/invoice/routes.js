@@ -168,7 +168,9 @@ const cleanEmail = (e) => (/deleted/i.test(String(e || "")) ? "" : String(e || "
  * Send one rendered invoice to every party: email (full invoice) + SMS (link).
  * recipients: [{ role, name, email, phone }]
  */
-async function dispatchInvoice({ rendered, data, recipients, links, smsMeta }) {
+async function dispatchInvoice({ rendered, data, recipients, links, smsMeta, channels = ["email", "sms"] }) {
+  const useEmail = channels.includes("email");
+  const useSms = channels.includes("sms");
   const viewUrl = links.imageUrl || links.htmlUrl;
   const results = [];
   const emailHtml = links.imageUrl
@@ -181,7 +183,7 @@ async function dispatchInvoice({ rendered, data, recipients, links, smsMeta }) {
   const seenEmail = new Set();
   const seenPhone = new Set();
   for (const r of recipients) {
-    const email = cleanEmail(r.email);
+    const email = useEmail ? cleanEmail(r.email) : "";
     if (email && !seenEmail.has(email.toLowerCase())) {
       seenEmail.add(email.toLowerCase());
       try {
@@ -191,7 +193,7 @@ async function dispatchInvoice({ rendered, data, recipients, links, smsMeta }) {
         results.push({ channel: "email", role: r.role, to: email, ok: false, error: e?.message });
       }
     }
-    const phone = cleanPhone(r.phone);
+    const phone = useSms ? cleanPhone(r.phone) : "";
     if (phone && !seenPhone.has(phone)) {
       seenPhone.add(phone);
       const body =
@@ -209,7 +211,7 @@ async function dispatchInvoice({ rendered, data, recipients, links, smsMeta }) {
 
 const summarize = (results) => {
   const ok = results.filter((r) => r.ok);
-  if (!results.length) return "No email or phone on file for the customer or provider";
+  if (!results.length) return "No phone number or email on file to send this to";
   const part = (ch) => {
     const all = results.filter((r) => r.channel === ch);
     return all.length ? `${ok.filter((r) => r.channel === ch).length}/${all.length} ${ch === "sms" ? "SMS" : "emails"}` : null;
@@ -223,14 +225,26 @@ router.post("/order/:id/send", async (req, res, next) => {
     const links = await publishInvoice(rendered, req.body?.imageDataUrl);
     const customer = order.user && typeof order.user === "object" ? order.user : {};
     const provider = order.to_id && typeof order.to_id === "object" ? order.to_id : {};
+    // The customer sending their own invoice gets it themselves only (not the provider).
+    const requester = req.user || {};
+    const isProviderOrAdmin = isAdmin(requester) || same(requester._id, order.to_id);
+    const customerOnly = !isProviderOrAdmin;
+    const allowed = ["email", "sms"];
+    const channels = Array.isArray(req.body?.channels)
+      ? req.body.channels.filter((c) => allowed.includes(c))
+      : allowed;
+    if (!channels.length) throw new BadRequestError("Choose SMS or email");
     const recipients = [
       { role: "customer", name: customer.name, email: data.customerEmail || customer.email, phone: customer.phone || data.customerPhone },
       ...(order.company?.email && order.company.email !== data.customerEmail
         ? [{ role: "customer", name: data.customerName, email: order.company.email, phone: order.company.phone }]
         : []),
-      { role: "provider", name: provider.comp_name || provider.name, email: provider.email, phone: provider.phone },
+      ...(customerOnly
+        ? []
+        : [{ role: "provider", name: provider.comp_name || provider.name, email: provider.email, phone: provider.phone }]),
     ];
     const results = await dispatchInvoice({
+      channels,
       rendered,
       data,
       recipients,

@@ -4,7 +4,9 @@ import Conversation from "../../models/Conversation.js";
 import Message from "../../models/Message.js";
 
 /**
- * GET /api/admin/chat-directory?type=all|renter|rentee&search=&page=1&limit=10
+ * GET /api/admin/chat-directory?type=all|renter|rentee|unread&search=&page=1&limit=10
+ * type=unread: only people whose chat has messages the admin hasn't read (owners and customers).
+ * Every response also has meta.unreadChats (how many chats are unread) for the tab count.
  *
  * One paginated list for the admin chat: every owner / customer, with the admin's
  * conversation (last message + unread count) already attached when one exists.
@@ -16,7 +18,7 @@ const escapeRx = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export async function getChatDirectory(req, res, next) {
   try {
     const adminId = new mongoose.Types.ObjectId(String(req.assignBy || req.user._id));
-    const type = ["renter", "rentee"].includes(req.query.type) ? req.query.type : "all";
+    const type = ["renter", "rentee", "unread"].includes(req.query.type) ? req.query.type : "all";
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const search = String(req.query.search || "").trim();
@@ -37,12 +39,41 @@ export async function getChatDirectory(req, res, next) {
     const otherIds = [...byUser.keys()].map((id) => new mongoose.Types.ObjectId(id));
     const activities = otherIds.map((id) => byUser.get(String(id)).lastActivity || new Date(0));
 
+    // Chats with messages to the admin that are still unread.
+    const convIdToUser = new Map();
+    for (const [uid, v] of byUser) convIdToUser.set(String(v.convId), uid);
+    const unreadConvs = convIdToUser.size
+      ? await Message.aggregate([
+          {
+            $match: {
+              conversationId: { $in: [...byUser.values()].map((v) => v.convId) },
+              receiverId: adminId,
+              "deliveryStatus.read": false,
+            },
+          },
+          { $group: { _id: "$conversationId" } },
+        ])
+      : [];
+    const unreadUserIds = unreadConvs
+      .map((u) => convIdToUser.get(String(u._id)))
+      .filter(Boolean)
+      .map((id) => new mongoose.Types.ObjectId(id));
+
     // 2) People, ranked so existing conversations come first.
     const roleMatch =
       type === "all"
         ? { $or: [{ role: { $in: ["renter", "rentee"] } }, { type: { $in: ["renter", "rentee"] } }] }
         : { $or: [{ role: type }, { type }] };
-    const and = [roleMatch, { status: { $ne: "deleted" } }, { _id: { $ne: adminId } }];
+    // Unread: everyone with an unread chat (any role, deleted accounts too), so the list
+    // matches the unread count; other tabs list active owners / customers.
+    const and =
+      type === "unread"
+        ? [{ _id: { $in: unreadUserIds } }, { _id: { $ne: adminId } }]
+        : [roleMatch, { status: { $ne: "deleted" } }, { _id: { $ne: adminId } }];
+    // Tab count = people the Unread list can actually show (a removed account has no row).
+    const unreadChatsCount = unreadUserIds.length
+      ? await User.countDocuments({ _id: { $in: unreadUserIds, $ne: adminId } })
+      : 0;
     // Search names, emails, phones AND the text of messages in the admin's conversations.
     const matchedByUser = new Map();
     if (search) {
@@ -129,6 +160,7 @@ export async function getChatDirectory(req, res, next) {
       success: true,
       data,
       pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)), hasMore: page * limit < total },
+      meta: { unreadChats: unreadChatsCount },
     });
   } catch (error) {
     next(error);

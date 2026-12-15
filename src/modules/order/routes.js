@@ -7,6 +7,7 @@ import {
   renterDispatchStats,
   renterDispatchLane,
   renteeOrder,
+  renteeOrderCounts,
   completeOrder,
   updateOnItsWay,
   fetchRenterOrder,
@@ -610,6 +611,7 @@ router.put("/renter/update/:id", validate(completeOrderSchema), completeOrder);
  *       500:
  *         description: Internal server error
  */
+router.get("/rentee/counts", renteeOrderCounts);
 router.get("/rentee", renteeOrder);
 
 /**
