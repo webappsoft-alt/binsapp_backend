@@ -4,6 +4,16 @@ import { UnauthorizedError, ForbiddenError } from "../utils/apiError.js";
 import User from "../models/User.js";
 import { AssignOrder, SubUserDetail } from "../models/AssignOrder.js";
 import mongoose from "mongoose";
+import { isSessionActive, touchSession } from "../utils/loginSessions.js";
+
+const SIGNED_OUT_MSG = "You have been signed out of this device. Please log in again.";
+
+/** Signed out by admin: this device (sid) or everywhere (sessionsRevokedAt). */
+export async function isTokenSignedOut(decoded, user) {
+  if (decoded?.sid && !(await isSessionActive(decoded.sid))) return true;
+  const revokedAt = user?.loginSecurity?.sessionsRevokedAt;
+  return Boolean(revokedAt && decoded?.iat && decoded.iat * 1000 < new Date(revokedAt).getTime());
+}
 
 // Fast in-memory cache for authenticated user lookups (15s TTL)
 // Eliminates redundant MongoDB User.findById queries across simultaneous dashboard requests
@@ -54,15 +64,22 @@ export const authenticate = async (req, res, next) => {
       throw new ForbiddenError(`User account is ${user.status}`);
     }
 
+    if (await isTokenSignedOut(decoded, user)) {
+      throw new UnauthorizedError(SIGNED_OUT_MSG);
+    }
+    touchSession(decoded.sid);
+
     // Attach to request
     req.user = user;
     req.token = token;
+    req.sessionId = decoded.sid || null;
     next();
   } catch (err) {
     if (err instanceof ForbiddenError) {
       // e.g. "User account is deactivated": say so instead of "invalid token".
       return next(err);
     }
+    if (err instanceof UnauthorizedError && err.message === SIGNED_OUT_MSG) return next(err);
     next(
       err.name === "TokenExpiredError"
         ? new UnauthorizedError("Session expired, please login again")

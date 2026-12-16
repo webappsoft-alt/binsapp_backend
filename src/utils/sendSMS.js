@@ -2,6 +2,7 @@ import axios from "axios";
 import config from "../config/env.js";
 import logger from "../config/logger.js";
 import { normalizePhone } from "./phone.js";
+import { isTwilioEnabled } from "./twilioSwitch.js";
 
 export const SMS_STATUS_CALLBACK_PATH = "/api/sms/status-callback";
 export const SMS_IN_TRANSIT_STATUSES = ["queued", "sending", "sent"];
@@ -151,8 +152,9 @@ export async function sendSMS({
       primaryFrom = alphaSender;
     }
 
-    // In dev / test or when credentials are not configured, log mock dispatch
-    if (!accountSid || !authToken) {
+    // TWILIO_ENABLED=0 (local), or no credentials: log a mock dispatch instead of sending.
+    const twilioOn = isTwilioEnabled();
+    if (!twilioOn || !accountSid || !authToken) {
       logger.info(`[SMS MOCK DISPATCH] To: ${rawPhone} | Message: ${body}`);
       let mockLog = null;
       try {
@@ -177,7 +179,9 @@ export async function sendSMS({
         from: primaryFrom,
         status: "mocked",
         logId: mockLog?._id,
-        message: "SMS logged (Twilio credentials not set)",
+        message: twilioOn
+          ? "SMS logged (Twilio credentials not set)"
+          : "SMS logged, not sent (TWILIO_ENABLED=0)",
       };
     }
 

@@ -10,6 +10,8 @@ const expoConfigSchema = new mongoose.Schema(
     checkoutEnabled: { type: Boolean, default: true },
     /** Keep large equipment sponsorship sales closed until the venue confirms capacity and placement. */
     equipmentSalesEnabled: { type: Boolean, default: false },
+    /** PS1–PS6 stay listed but cannot be reserved until the Portable Sanitation Pavilion layout is confirmed with the venue (client, Dec 16 2026). */
+    sanitationSalesEnabled: { type: Boolean, default: false },
     /**
      * Visitor registration (client: all admission is FREE, every registration
      * must be approved by admin, max 10 people per order incl. children).

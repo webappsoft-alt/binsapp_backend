@@ -34,10 +34,10 @@ const FONT =
   "'Rubik', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 
 const CONTACT = {
-  developer: "John Zaloum",
+  developer: "John P. Zaloum",
   email: "john@cenzoredev.com",
-  office: "(407) 258-5860",
-  officeTel: "+14072585860",
+  office: "(407) 250-5860",
+  officeTel: "+14072505860",
   cell: "(989) 578-0202",
   cellTel: "+19895780202",
   site: "cenzoredev.com",
@@ -392,7 +392,7 @@ export function buildCenzoConfirmationEmail(inquiry = {}) {
             ${eyebrow("Inquiry received")}
             <h1 class="h1" style="margin:0 0 14px 0;font-family:${FONT};font-size:28px;line-height:36px;font-weight:700;color:${C.ink};">${firstName ? `Thank you, ${firstName}.` : "Thank you for reaching out."}</h1>
             ${paragraph(
-    `Your inquiry has been delivered to developer <strong style="color:${C.ink};">${CONTACT.developer}</strong>, who personally reviews every submission. You&rsquo;ll hear from us within <strong style="color:${C.ink};">24&ndash;48 business hours</strong>.`,
+    `Your inquiry has been delivered to founder <strong style="color:${C.ink};">${CONTACT.developer}</strong>, who personally reviews every submission. You&rsquo;ll hear from us within <strong style="color:${C.ink};">24&ndash;48 business hours</strong>.`,
     { margin: "0 0 24px 0" }
   )}
             <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.soft}" style="background-color:${C.soft};border:1px solid ${C.line};border-radius:10px;">
@@ -429,9 +429,9 @@ export function buildCenzoConfirmationEmail(inquiry = {}) {
             ${sectionTitle("What happens next")}
             <div style="height:12px;line-height:12px;font-size:0;">&nbsp;</div>
             <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-              ${step("1", "Personal review", `${CONTACT.developer} reviews your project scope, location and goals for site and development feasibility.`)}
+              ${step("1", "Personal review", `${CONTACT.developer} reviews the property or opportunity, its location and your goals.`)}
               ${step("2", "Direct follow-up", "We&rsquo;ll contact you by phone or email within 24&ndash;48 business hours to discuss the details.")}
-              ${step("3", "Next steps", "Where there&rsquo;s a fit, we move to confidential planning &mdash; NDAs, partnership structuring or project execution.", true)}
+              ${step("3", "Next steps", "Where there&rsquo;s a fit, we move to confidential discussions &mdash; NDAs, due diligence or partnership structuring.", true)}
             </table>`;
 
   const summary = `
@@ -457,7 +457,7 @@ export function buildCenzoConfirmationEmail(inquiry = {}) {
               <tr>
                 <td style="padding:24px 24px 22px 24px;font-family:${FONT};">
                   <p style="margin:0 0 4px 0;font-size:11px;line-height:16px;font-weight:600;letter-spacing:1.4px;text-transform:uppercase;color:#6ee7b7;">Need to reach us sooner?</p>
-                  <p style="margin:0 0 6px 0;font-size:18px;line-height:24px;font-weight:700;color:${C.white};">${CONTACT.developer}, Developer</p>
+                  <p style="margin:0 0 6px 0;font-size:18px;line-height:24px;font-weight:700;color:${C.white};">${CONTACT.developer}, Founder</p>
                   <p style="margin:0 0 18px 0;font-size:14px;line-height:22px;color:#b8c6d9;">For time-sensitive matters &mdash; an off-market parcel, a contract deadline or a partnership question &mdash; contact John directly.</p>
                   <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
                     <td class="stack" valign="top">
@@ -482,7 +482,7 @@ export function buildCenzoConfirmationEmail(inquiry = {}) {
 
   return shell({
     title: "We received your inquiry | Cenzo R.E. Developments",
-    preheader: `Thanks${firstName ? `, ${fullName.trim().split(/\s+/)[0]}` : ""} — your inquiry (${refCode}) is with developer John Zaloum. Expect a reply within 24–48 business hours.`,
+    preheader: `Thanks${firstName ? `, ${fullName.trim().split(/\s+/)[0]}` : ""} — your inquiry (${refCode}) is with founder John P. Zaloum. Expect a reply within 24–48 business hours.`,
     content: [
       header("Inquiry received"),
       section(hero, { padding: "36px 36px 32px 36px" }),

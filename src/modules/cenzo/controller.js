@@ -22,7 +22,7 @@ export async function submitInquiryController(req, res, next) {
     return res.status(201).json({
       success: true,
       message:
-        "Thank you! Your opportunity inquiry has been submitted directly to Developer John Zaloum. We will be in touch shortly.",
+        "Thank you! Your inquiry has been submitted directly to John P. Zaloum, Founder of Cenzo R.E. Developments Corp. We will be in touch shortly.",
       data: {
         id: inquiry._id,
         fullName: inquiry.fullName,

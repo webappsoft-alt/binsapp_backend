@@ -1,4 +1,5 @@
 import { normalizePhone, phoneLookupVariants } from "./phone.js";
+import { isTwilioEnabled } from "./twilioSwitch.js";
 
 /**
  * Test numbers that skip Twilio send/verify (fixed OTP 1234).
@@ -41,6 +42,8 @@ export const STATIC_OTP_PHONES = new Set([
 
 export function isStaticOtpPhone(phone) {
   if (!phone) return false;
+  // TWILIO_ENABLED=0 (local): no OTP SMS goes out, so every number uses the fixed code 1234.
+  if (!isTwilioEnabled()) return true;
   const raw = String(phone).trim();
   const normalized = normalizePhone(phone);
   if (STATIC_OTP_PHONES.has(normalized)) {

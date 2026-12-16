@@ -2183,6 +2183,12 @@ import {
 import { lookupCommercialLeads, getCommercialLeadDetail } from "./commercialLeadDetail.controller.js";
 import { getChatDirectory } from "./chatDirectory.controller.js";
 import { getUserStripe } from "./userStripe.controller.js";
+import {
+  getUserSessions,
+  logoutUserSession,
+  logoutAllUserSessions,
+  deleteUserSession,
+} from "./userSessions.controller.js";
 import { getOwnerLeads } from "./ownerLeads.controller.js";
 import { listAttachments, getAttachment } from "./attachments.controller.js";
 import { getServiceRequestDetail } from "./serviceRequestDetail.controller.js";
@@ -2249,6 +2255,11 @@ router.put("/notification-settings", authenticate, admin, updateNotificationSett
 router.get("/chat-directory", authenticate, admin, getChatDirectory);
 // Customer / owner details: saved Stripe cards + Stripe Connect account and business details
 router.get("/users/:id/stripe", authenticate, admin, getUserStripe);
+// Customer / owner details: logins & devices (sign out one device, everywhere, or delete a record)
+router.get("/users/:id/sessions", authenticate, admin, getUserSessions);
+router.post("/users/:id/sessions/logout-all", authenticate, admin, logoutAllUserSessions);
+router.post("/users/:id/sessions/:sessionId/logout", authenticate, admin, logoutUserSession);
+router.delete("/users/:id/sessions/:sessionId", authenticate, admin, deleteUserSession);
 router.get("/owners/:id/leads", authenticate, admin, getOwnerLeads);
 
 // Attachments library: every uploaded file, who uploaded it and for which service

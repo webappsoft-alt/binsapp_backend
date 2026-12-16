@@ -1,4 +1,5 @@
 import logger from "../config/logger.js";
+import { isTwilioEnabled } from "./twilioSwitch.js";
 import TempUser from "../models/TempUser.js";
 import { generateOTP } from "./Generator.js";
 import { sendEmail } from "./emailHelper.js";
@@ -162,6 +163,11 @@ export async function sendOtp(email, type = "mfa") {
 }
 
 export async function sendSMSOTP(phone, hash) {
+  // TWILIO_ENABLED=0: never call Twilio Verify (the code is 1234, see staticOtpPhones.js).
+  if (!isTwilioEnabled()) {
+    logger.info("sendSMSOTP.twilio_disabled", { phone });
+    return { success: true, mocked: true, data: { code: "1234" } };
+  }
   try {
     const body = new URLSearchParams();
     body.append("To", phone);
@@ -218,6 +224,11 @@ export async function sendSMSOTP(phone, hash) {
 }
 
 export async function verifyCode(phone, code) {
+  if (!isTwilioEnabled()) {
+    return String(code).trim() === "1234"
+      ? { success: true, message: "Verification successful!" }
+      : { success: false, message: "Verification failed. Please check the code and try again." };
+  }
   try {
     const response = await axios.post(
       `https://verify.twilio.com/v2/Services/${config.get(

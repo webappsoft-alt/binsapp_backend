@@ -8,7 +8,9 @@ async function getOrCreate() {
 
 const plain = (doc) => {
   const o = doc.toObject();
-  return { topBar: o.topBar, modal: o.modal, updatedAt: o.updatedAt };
+  // The website popup was removed: always report it off, even if an old save left it on.
+  const modal = o.modal ? { ...o.modal, enabled: false } : o.modal;
+  return { topBar: o.topBar, modal, updatedAt: o.updatedAt };
 };
 
 export async function getSiteAds() {

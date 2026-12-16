@@ -1,4 +1,5 @@
 import TempUser from "../../models/TempUser.js";
+import { createLoginSession, isSessionActive } from "../../utils/loginSessions.js";
 import User from "../../models/User.js";
 import {
   generateOTP,
@@ -344,13 +345,16 @@ export async function verifyOtp(fcmtoken, code, token, loginContext = null) {
         !newUser.lastLogin &&
         newUser.createdAt &&
         Date.now() - new Date(newUser.createdAt).getTime() < 60 * 60 * 1000;
-      await recordSuccessfulLogin(newUser, ctx, { notify: !isFreshSignup });
+      const loginCtx = (await recordSuccessfulLogin(newUser, ctx, { notify: !isFreshSignup })) || ctx;
+      // One session row per device; its id rides in the tokens so admin can sign out this device alone.
+      const session = await createLoginSession(newUser, loginCtx, { method: "otp" });
       const populatedUser = await User.findById(newUser._id).populate([
         "junkRemoval",
         "treeRemoval",
         "company",
       ]);
       const payload = { _id: user._id, phone: user.phone, type: user.type };
+      if (session?.sid) payload.sid = session.sid;
       const accessToken = generateAccessToken(payload);
       const refreshToken = generateRefreshToken(payload);
       return {
@@ -609,7 +613,19 @@ export async function refreshTokens(token) {
   if (!token) throw new UnauthorizedError("Refresh token missing");
 
   const decoded = decodeToken(token, "refresh");
+  // Signed out by admin (this device, or everywhere): no new tokens.
+  if (decoded.sid && !(await isSessionActive(decoded.sid))) {
+    throw new UnauthorizedError("You have been signed out of this device. Please log in again.");
+  }
+  const owner = await User.findById(decoded._id).select("loginSecurity.sessionsRevokedAt").lean();
+  const revokedAt = owner?.loginSecurity?.sessionsRevokedAt;
+  if (revokedAt && decoded.iat && decoded.iat * 1000 < new Date(revokedAt).getTime()) {
+    throw new UnauthorizedError("You have been signed out. Please log in again.");
+  }
   const payload = { _id: decoded._id, email: decoded.email };
+  if (decoded.phone) payload.phone = decoded.phone;
+  if (decoded.type) payload.type = decoded.type;
+  if (decoded.sid) payload.sid = decoded.sid;
 
   const accessToken = generateAccessToken(payload);
   const refreshToken = generateRefreshToken(payload);

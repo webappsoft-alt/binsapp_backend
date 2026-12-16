@@ -269,6 +269,8 @@ const userSchema = new mongoose.Schema(
       lastLoginIp: { type: String, default: null },
       lastLoginLocation: { type: String, default: null },
       lastLoginDevice: { type: String, default: null },
+      /** Admin "Sign out everywhere": tokens issued before this are refused. */
+      sessionsRevokedAt: { type: Date, default: null },
       recentAttempts: {
         type: [
           {

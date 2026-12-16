@@ -58,6 +58,17 @@ async function releaseExpiredHolds() {
   return stale.length;
 }
 
+/**
+ * PS1–PS6 are listed as "Locations Pending Venue Confirmation" (client, Dec 16 2026):
+ * nobody can reserve them — online or by admin — until the admin opens
+ * Portable Sanitation sales after Dezerland confirms the Pavilion space.
+ */
+function assertSanitationOpen(booth, cfg) {
+  if (booth?.category === "sanitation" && cfg.sanitationSalesEnabled !== true) {
+    throw new BadRequestError("PS1–PS6 locations are pending venue confirmation. Reservations open once the Portable Sanitation Pavilion layout is final.");
+  }
+}
+
 class ExpoService {
   async catalog() {
     const cfg = await getConfig();
@@ -66,6 +77,7 @@ class ExpoService {
       earlyBird: earlyBirdInfo(cfg),
       checkoutEnabled: cfg.checkoutEnabled,
       equipmentSalesEnabled: cfg.equipmentSalesEnabled === true,
+      sanitationSalesEnabled: cfg.sanitationSalesEnabled === true,
       holdMinutes: HOLD_MINUTES,
       registration: publicRegistration(cfg),
     };
@@ -134,6 +146,7 @@ class ExpoService {
       if (booth.category === "equipment" && cfg.equipmentSalesEnabled !== true) {
         throw new BadRequestError("Equipment showcase reservations are not open while venue placement and capacity are being confirmed. Please submit an inquiry.");
       }
+      assertSanitationOpen(booth, cfg);
       amount = priceFor(booth, phase);
       label = `${booth.label} ${booth.id}`;
     } else if (input.kind === "sponsor") {
@@ -148,6 +161,7 @@ class ExpoService {
           const c = BOOTH_CATEGORIES[pkg.boothCategory];
           throw new BadRequestError(`Pick your included ${c.label} (${c.prefix}1–${c.prefix}${c.count}).`);
         }
+        assertSanitationOpen(booth, cfg);
         label = `${pkg.label} + ${booth.label} ${booth.id}`;
       }
     } else {
@@ -545,6 +559,7 @@ class ExpoService {
         prices: publicCatalog(effectivePhase(cfg), cfg),
         checkoutEnabled: cfg.checkoutEnabled,
         equipmentSalesEnabled: cfg.equipmentSalesEnabled === true,
+        sanitationSalesEnabled: cfg.sanitationSalesEnabled === true,
         sponsorLimits: { gold: cfg.sponsorLimits?.gold ?? null, supporting: cfg.sponsorLimits?.supporting ?? null },
       },
     };
@@ -568,6 +583,7 @@ class ExpoService {
       if (booth.category === "equipment" && cfg.equipmentSalesEnabled !== true) {
         throw new BadRequestError("Equipment showcase reservations are not open until venue placement and capacity are confirmed.");
       }
+      assertSanitationOpen(booth, cfg);
       label = `${booth.label} ${booth.id}`;
       listPrice = priceFor(booth, phase);
     } else {
@@ -582,6 +598,7 @@ class ExpoService {
           const c = BOOTH_CATEGORIES[pkg.boothCategory || "standard"];
           throw new BadRequestError(`Pick the included ${c.label} (${c.prefix}1–${c.prefix}${c.count}).`);
         }
+        assertSanitationOpen(booth, cfg);
         label = `${pkg.label} + ${booth.label} ${booth.id}`;
       }
     }
@@ -673,7 +690,7 @@ class ExpoService {
     return booking.toObject();
   }
 
-  async adminSetConfig({ pricePhase, checkoutEnabled, equipmentSalesEnabled, sponsorLimits, earlyBird } = {}) {
+  async adminSetConfig({ pricePhase, checkoutEnabled, equipmentSalesEnabled, sanitationSalesEnabled, sponsorLimits, earlyBird } = {}) {
     const set = {};
     if (earlyBird) {
       if (typeof earlyBird.enabled === "boolean") {
@@ -687,6 +704,7 @@ class ExpoService {
     if (pricePhase) set.pricePhase = pricePhase;
     if (typeof checkoutEnabled === "boolean") set.checkoutEnabled = checkoutEnabled;
     if (typeof equipmentSalesEnabled === "boolean") set.equipmentSalesEnabled = equipmentSalesEnabled;
+    if (typeof sanitationSalesEnabled === "boolean") set.sanitationSalesEnabled = sanitationSalesEnabled;
     for (const k of ["gold", "supporting"]) {
       if (sponsorLimits && sponsorLimits[k] !== undefined) set[`sponsorLimits.${k}`] = sponsorLimits[k];
     }

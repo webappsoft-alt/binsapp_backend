@@ -106,13 +106,20 @@ export async function getUserStripe(req, res, next) {
   try {
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) throw new BadRequestError("Invalid user id");
-    const user = await User.findById(id).select("cus_id accountId accountId_verified role type").lean();
+    const user = await User.findById(id).select("cus_id accountId accountId_verified role type name comp_name").lean();
     if (!user) throw new NotFoundError("User not found");
 
     const cardsPart = (async () => {
       if (!user.cus_id) return { customerId: null, cards: [] };
       try {
         const data = await getCards(id);
+        // Stripe has no holder name when the card form didn't ask for one: show the account name instead.
+        const fallbackName = user.name || user.comp_name || null;
+        data.cards = (data.cards || []).map((c) => ({
+          ...c,
+          holderFromAccount: !c.name && Boolean(fallbackName),
+          name: c.name || fallbackName,
+        }));
         return { customerId: user.cus_id, dashboardUrl: dashboard(`customers/${user.cus_id}`), ...data };
       } catch (e) {
         logger.warn("admin user stripe cards failed", { userId: id, error: e?.message });

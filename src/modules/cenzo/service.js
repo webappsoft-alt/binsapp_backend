@@ -124,7 +124,7 @@ class CenzoService {
           replyTo: "john@cenzoredev.com",
           subject: clientSubject,
           html: clientHtml,
-          text: `Congratulations ${fullName}!\n\nThank you for reaching out to Cenzo R.E. Developments. We have received your opportunity inquiry regarding ${inquiryType} [Ref: #${refCode}].\n\nDeveloper John Zaloum personally reviews every inquiry. Our team will review your project details and respond directly within 24 to 48 business hours.\n\nDirect Developer Access:\nJohn Zaloum • Cenzo R.E. Developments\nOrlando, Florida\nOffice: (407) 258-5860 | Cell: (989) 578-0202\nEmail: john@cenzoredev.com`,
+          text: `Congratulations ${fullName}!\n\nThank you for reaching out to Cenzo R.E. Developments Corp. We have received your inquiry regarding ${inquiryType} [Ref: #${refCode}].\n\nFounder John P. Zaloum personally reviews every inquiry and will respond directly within 24 to 48 business hours.\n\nDirect Access:\nJohn P. Zaloum • Cenzo R.E. Developments Corp.\nOrlando, Florida\nOffice: (407) 250-5860 | Mobile: (989) 578-0202\nEmail: john@cenzoredev.com`,
         };
 
         await transporter.sendMail(clientMailOptions);

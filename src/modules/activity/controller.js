@@ -6,6 +6,7 @@ import { logActivity } from "../../utils/activityLogger.js";
 import { getPresenceSnapshot, dayKey } from "../../utils/presence.js";
 import { DIFF_ACTIONS } from "../../utils/activityDiff.js";
 import { BadRequestError, NotFoundError } from "../../utils/apiError.js";
+import { revokeSessions } from "../../utils/loginSessions.js";
 
 const CATEGORIES = ["auth", "order", "profile", "payment", "chat", "equipment", "company", "support", "review", "admin", "other"];
 const ROLES = ["customer", "provider", "company", "admin"];
@@ -122,6 +123,10 @@ export async function recordClientEvent(req, res, next) {
     if (!rule) throw new BadRequestError("Unknown activity event");
     const [action, category, description] = rule;
     await logActivity({ user: req.user, action, category, description, method: "POST", path: "/activity/event", req });
+    // The user logged out on this device: close its login session.
+    if (req.body?.action === "logout" && req.sessionId) {
+      await revokeSessions(req.user._id, { sid: req.sessionId }, { by: "user", reason: "logout" }).catch(() => {});
+    }
     return res.status(201).json({ success: true });
   } catch (error) {
     next(error);

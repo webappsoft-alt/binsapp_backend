@@ -143,18 +143,25 @@ export async function getLoginContext(req) {
   const device = describeDevice(userAgent, req.headers["x-client-platform"]);
 
   let location = null;
+  let coords = null;
   const cfCity = req.headers["cf-ipcity"];
   const cfCountry = req.headers["cf-ipcountry"];
   if (cfCountry && cfCountry !== "XX") {
     location = [cfCity, req.headers["cf-region"], countryName(cfCountry)].filter(Boolean).join(", ");
+    const cfLat = Number(req.headers["cf-iplatitude"]);
+    const cfLng = Number(req.headers["cf-iplongitude"]);
+    if (validCoord(cfLat, cfLng)) coords = { lat: cfLat, lng: cfLng, source: "ip" };
   } else if (isPrivateIp(ip)) {
     location = LOCAL_NETWORK;
   } else {
     const geo = await lookupGeo(ip);
     if (geo) location = [geo.city, geo.region, countryName(geo.country)].filter(Boolean).join(", ");
+    if (Array.isArray(geo?.ll) && validCoord(Number(geo.ll[0]), Number(geo.ll[1]))) {
+      coords = { lat: Number(geo.ll[0]), lng: Number(geo.ll[1]), source: "ip" };
+    }
   }
 
-  return { ip: ip || "unknown", userAgent, device, location: location || UNKNOWN_LOCATION };
+  return { ip: ip || "unknown", userAgent, device, location: location || UNKNOWN_LOCATION, coords };
 }
 
 const LOCAL_NETWORK = "Local network";
@@ -232,10 +239,20 @@ export async function withUserLocation(ctx, user) {
     }
     const lat = Number(src.currentlat);
     const lng = Number(src.currentlng);
-    let place = validCoord(lat, lng) ? await reverseGeocode(lat, lng) : null;
-    if (!place && validCoord(Number(src.lat), Number(src.lng))) place = await reverseGeocode(Number(src.lat), Number(src.lng));
+    let coords = null;
+    let place = null;
+    if (validCoord(lat, lng)) {
+      coords = { lat, lng, source: "profile" };
+      place = await reverseGeocode(lat, lng);
+    }
+    if (validCoord(Number(src.lat), Number(src.lng))) {
+      if (!coords) coords = { lat: Number(src.lat), lng: Number(src.lng), source: "profile" };
+      if (!place) place = await reverseGeocode(Number(src.lat), Number(src.lng));
+    }
     if (!place && typeof src.address === "string" && src.address.trim()) place = src.address.trim().slice(0, 120);
-    return place ? { ...ctx, location: place } : ctx;
+    const next = place ? { ...ctx, location: place } : { ...ctx };
+    if (!next.coords && coords) next.coords = coords;
+    return next;
   } catch {
     return ctx;
   }
@@ -438,6 +455,8 @@ export async function recordSuccessfulLogin(
     ctx,
   });
   if (notify) logged.then((entry) => notifyUser(user, "success", ctx, { activityId: entry?._id }));
+  // The enriched context (location / coords) is reused for the login session row.
+  return ctx;
 }
 
 // ---------------------------------------------------------------------------

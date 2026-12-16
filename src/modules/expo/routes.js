@@ -186,6 +186,7 @@ router.put(
       pricePhase: Joi.string().valid("early_bird", "standard"),
       checkoutEnabled: Joi.boolean(),
       equipmentSalesEnabled: Joi.boolean(),
+      sanitationSalesEnabled: Joi.boolean(),
       earlyBird: Joi.object({
         enabled: Joi.boolean(),
         endsAt: Joi.date().iso().allow(null),

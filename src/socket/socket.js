@@ -1,4 +1,5 @@
 import { Server } from "socket.io";
+import { isTokenSignedOut } from "../middlewares/auth.js";
 import jwt from "jsonwebtoken";
 import config from "../config/env.js";
 // import redis from "../config/redis.js";
@@ -406,8 +407,13 @@ export const initSocket = (server) => {
         if (user.status === "deleted" || user.status === "deactivated") {
           return next(new Error(`Account ${user.status}`));
         }
+        // Signed out by admin (this device or everywhere): refuse the socket too.
+        if (await isTokenSignedOut(decoded, user)) {
+          return next(new Error("Authentication error: Signed out"));
+        }
 
         socket.user = user;
+        socket.sessionId = decoded.sid || null;
         next();
       }
     } catch (err) {
@@ -438,6 +444,8 @@ export const initSocket = (server) => {
 
     connectedUsers.set(socket.user._id.toString(), socket.id);
     socket.join(`user_${socket.user._id}`);
+    // Room per login session, so admin "Sign out this device" can kick just this one.
+    if (socket.sessionId) socket.join(`session_${socket.sessionId}`);
 
     // Live presence (admin "online now" / daily active) + activity log of socket actions.
     presenceConnect(socket);
@@ -5643,6 +5651,21 @@ export const initSocket = (server) => {
               order.status === "pending"
                 ? "This request is still waiting for a provider to accept it. Pickup can be requested once the unit is on site."
                 : "Pickup can only be requested for an active order.",
+          });
+          return;
+        }
+        // Pickup only after the unit is on site (provider uploaded the drop-off photo).
+        const isCommercialOrder = Boolean(
+          order.company ||
+            order.companyId ||
+            order.jobSite ||
+            order.metadata?.source === "builder_offer" ||
+            order.metadata?.builderOfferId,
+        );
+        if (!isCommercialOrder && !order.dropoffimage) {
+          callback({
+            success: false,
+            message: "Pickup can be requested once the provider has dropped off the unit.",
           });
           return;
         }
