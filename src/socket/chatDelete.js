@@ -58,7 +58,12 @@ export function registerChatDeleteHandlers(socket, io, uploadedUrls) {
       if (!me) return cb({ success: false, error: "Not signed in" });
       const msg = await Message.findById(data.messageId).lean();
       if (!msg) return cb({ success: false, error: "Message not found" });
-      if (String(msg.senderId) !== me) return cb({ success: false, error: "You can only delete your own messages" });
+      // Driver portal sessions send as their provider (socket.assignBy); a driver may
+      // delete only the messages they typed themselves (sentByDriver).
+      const own = socket.assignBy
+        ? String(msg.senderId) === String(socket.assignBy) && String(msg.sentByDriver || "") === me
+        : String(msg.senderId) === me;
+      if (!own) return cb({ success: false, error: "You can only delete your own messages" });
       if (msg.isDeleted) return cb({ success: true, messageId: String(msg._id) });
 
       const url = msg.attachment?.url;
@@ -75,6 +80,7 @@ export function registerChatDeleteHandlers(socket, io, uploadedUrls) {
       const payload = { messageId: String(msg._id), conversationId: String(msg.conversationId) };
       io.to(`user_${msg.senderId}`).emit("message:deleted", payload);
       io.to(`user_${msg.receiverId}`).emit("message:deleted", payload);
+      if (msg.sentByDriver) io.to(`user_${msg.sentByDriver}`).emit("message:deleted", payload);
       cb({ success: true, ...payload });
     } catch (e) {
       logger.error(`message:delete failed: ${e?.message}`);

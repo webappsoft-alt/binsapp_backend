@@ -15,7 +15,19 @@ const driverChatMessageSchema = new Schema(
     from: { type: String, enum: ["driver", "operator", "admin"], required: true },
     // Who sent it when from is "operator" or "admin" (a User id).
     senderUser: { type: Schema.Types.ObjectId, ref: "User", default: null },
-    content: { type: String, required: true, trim: true, maxlength: 4000 },
+    // Text, or the caption-less body of a photo / file message (then empty).
+    content: { type: String, default: "", trim: true, maxlength: 4000 },
+    type: { type: String, enum: ["text", "image", "file"], default: "text" },
+    // Photo or document sent over the chat socket upload (our storage bucket only).
+    attachment: {
+      url: String,
+      filename: String,
+      mimetype: String,
+      size: Number,
+    },
+    // Sender deleted it: kept as "This message was deleted" for both sides.
+    isDeleted: { type: Boolean, default: false },
+    deletedAt: { type: Date, default: null },
     // Optional: the order the message is about.
     order: { type: Schema.Types.ObjectId, ref: "Order", default: null },
     readByDriver: { type: Boolean, default: false },

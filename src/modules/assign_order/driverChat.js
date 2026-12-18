@@ -9,6 +9,7 @@ import DriverChatMessage from "../../models/DriverChatMessage.js";
 import { AssignOrder, SubUserDetail } from "../../models/AssignOrder.js";
 import User from "../../models/User.js";
 import { io } from "../../socket/socket.js";
+import { chatStoragePath, deleteStorageFile } from "../../socket/chatDelete.js";
 import logger from "../../config/logger.js";
 
 const { isValidObjectId } = mongoose;
@@ -28,7 +29,10 @@ function toRow(m) {
   return {
     _id: m._id,
     from: m.from,
-    content: m.content,
+    content: m.isDeleted ? "" : m.content,
+    type: m.type || "text",
+    attachment: !m.isDeleted && m.attachment?.url ? m.attachment : null,
+    isDeleted: Boolean(m.isDeleted),
     order: m.order || null,
     createdAt: m.createdAt,
     readByDriver: Boolean(m.readByDriver),
@@ -63,15 +67,33 @@ async function listMessages(filter, before) {
   return { messages: rows.reverse().map(toRow), hasMore: rows.length >= PAGE };
 }
 
-async function createMessage({ operator, driver, from, senderUser = null, content, order = null }) {
+/** A photo / document uploaded over the chat socket: must live in our storage bucket. */
+function cleanAttachment(att) {
+  if (!att || typeof att !== "object") return null;
+  const url = String(att.url || "").slice(0, 2000);
+  if (!url || !chatStoragePath(url)) throw new HttpError(400, "Invalid attachment");
+  return {
+    url,
+    filename: String(att.filename || "file").slice(0, 200),
+    mimetype: String(att.mimetype || "").slice(0, 120),
+    size: Math.max(0, Number(att.size) || 0),
+  };
+}
+
+async function createMessage({ operator, driver, from, senderUser = null, content, order = null, type = "text", attachment = null }) {
   const text = cleanText(content);
-  if (!text) throw new HttpError(400, "Message cannot be empty");
+  const kind = ["image", "file"].includes(type) ? type : "text";
+  const att = kind === "text" ? null : cleanAttachment(attachment);
+  if (kind === "text" && !text) throw new HttpError(400, "Message cannot be empty");
+  if (kind !== "text" && !att) throw new HttpError(400, "Attachment missing");
   const doc = await DriverChatMessage.create({
     operator,
     driver,
     from,
     senderUser,
     content: text,
+    type: kind,
+    ...(att ? { attachment: att } : {}),
     order: order && isValidObjectId(order) ? order : null,
     readByDriver: from === "driver",
     readByOperator: from === "operator",
@@ -79,6 +101,28 @@ async function createMessage({ operator, driver, from, senderUser = null, conten
   const populated = await doc.populate({ path: "senderUser", select: "name comp_name" });
   emit(populated);
   return toRow(populated);
+}
+
+/** The sender removes one of their own messages; the file leaves storage too. */
+async function deleteOwnMessage(filter, messageId) {
+  if (!isValidObjectId(messageId)) throw new HttpError(400, "Invalid message");
+  const msg = await DriverChatMessage.findOne({ _id: messageId, ...filter }).lean();
+  if (!msg) throw new HttpError(404, "Message not found");
+  if (!msg.isDeleted) {
+    await DriverChatMessage.updateOne(
+      { _id: msg._id },
+      { $set: { isDeleted: true, deletedAt: new Date(), content: "" }, $unset: { attachment: 1 } },
+    );
+    if (msg.attachment?.url) deleteStorageFile(msg.attachment.url).catch(() => {});
+  }
+  const payload = { operator: String(msg.operator), driver: String(msg.driver), messageId: String(msg._id) };
+  try {
+    io?.to(`user_${msg.operator}`).emit("driver-chat:deleted", payload);
+    io?.to(`user_${msg.driver}`).emit("driver-chat:deleted", payload);
+  } catch (err) {
+    logger.warn("driverChat.delete_emit_failed", { error: err?.message });
+  }
+  return payload;
 }
 
 /** Driver session: the provider who hired this driver. */
@@ -221,7 +265,15 @@ export const driverSendMessage = wrap(async (req) => {
     from: "driver",
     content: req.body?.content,
     order: req.body?.order,
+    type: req.body?.type,
+    attachment: req.body?.attachment,
   });
+});
+
+export const driverDeleteMessage = wrap(async (req) => {
+  const operator = driverOperatorId(req);
+  if (!operator) throw new HttpError(404, "No provider linked to this driver");
+  return deleteOwnMessage({ operator, driver: req.user._id, from: "driver" }, req.params.messageId);
 });
 
 export const driverUnreadCount = wrap(async (req) => {
@@ -279,7 +331,15 @@ export const operatorSendMessage = wrap(async (req) => {
     senderUser: req.user._id,
     content: req.body?.content,
     order: req.body?.order,
+    type: req.body?.type,
+    attachment: req.body?.attachment,
   });
+});
+
+export const operatorDeleteMessage = wrap(async (req) => {
+  const operator = req.user._id;
+  await assertOperatorOwnsDriver(operator, req.params.driverId);
+  return deleteOwnMessage({ operator, driver: req.params.driverId, from: "operator" }, req.params.messageId);
 });
 
 // ---------- Admin ----------

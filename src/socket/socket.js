@@ -6273,6 +6273,8 @@ export const initSocket = (server) => {
           type,
           receiverId: targetReceiverId,
         };
+        // Driver portal: the provider is the sender, remember which driver typed it.
+        if (socket.assignBy && socket.user?._id) messageData.sentByDriver = socket.user._id;
 
         if (type === "text") {
           messageData.content = content;

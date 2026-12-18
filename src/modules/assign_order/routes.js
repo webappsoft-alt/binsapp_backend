@@ -36,10 +36,12 @@ import {
   driverGetMessages,
   driverProfile,
   driverSendMessage,
+  driverDeleteMessage,
   driverUnreadCount,
   operatorDriverThreads,
   operatorGetMessages,
   operatorSendMessage,
+  operatorDeleteMessage,
 } from "./driverChat.js";
 import { validate } from "../../middlewares/validate.js";
 import {
@@ -173,6 +175,7 @@ router.get("/operator/drivers", authenticate, getOperatorDrivers);
 router.get("/operator/driver-chats", authenticate, operatorDriverThreads);
 router.get("/operator/driver-chats/:driverId/messages", authenticate, operatorGetMessages);
 router.post("/operator/driver-chats/:driverId/messages", authenticate, operatorSendMessage);
+router.delete("/operator/driver-chats/:driverId/messages/:messageId", authenticate, operatorDeleteMessage);
 router.get("/operator/drivers/:id/details", authenticate, getOperatorDriverDetails);
 // Admin: every provider's drivers (list + full profile).
 router.get("/admin/drivers", authenticate, admin, adminListDrivers);
@@ -542,6 +545,7 @@ router.get("/getAssignOrderList", getAssignOrderList);
 router.get("/driver/profile", driverProfile);
 router.get("/driver/provider-chat", driverGetMessages);
 router.post("/driver/provider-chat", driverSendMessage);
+router.delete("/driver/provider-chat/:messageId", driverDeleteMessage);
 router.get("/driver/provider-chat/unread", driverUnreadCount);
 // ==========================================
 // DRIVER WORKFLOW EXECUTION (Driver/SubUser or Owner acting as driver)

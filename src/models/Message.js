@@ -12,6 +12,13 @@ const messageSchema = new Schema({
     required: true,
     ref: "User",
   },
+  // Set when a hired driver sent it from the driver portal (senderId is then the
+  // provider). Lets that driver delete their own messages, and only those.
+  sentByDriver: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "SubUserDetail",
+    default: undefined,
+  },
   conversationId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "Conversation",
