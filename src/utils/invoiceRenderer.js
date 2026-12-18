@@ -183,6 +183,98 @@ const moneyVars = (m) => ({
   statusBg: m.statusBg,
 });
 
+/**
+ * Separate invoice for the dumpster weight overage that was cut from the
+ * extra-weight hold at completion (INV-<order>-W). The main order invoice
+ * still lists the same overage line, so the order total stays complete.
+ */
+function overagePaidNote(hold) {
+  const held = num(hold.amount);
+  const fromHold = num(hold.capturedAmount);
+  const extra = num(hold.extraChargeAmount);
+  const released = Math.max(0, held - fromHold);
+  const parts = [];
+  if (fromHold > 0) parts.push(`${money(fromHold)} was taken from the ${money(held)} extra weight hold on your card`);
+  if (extra > 0) parts.push(`${money(extra)} more was charged to your card because the charge was larger than the hold`);
+  let note = parts.length ? `${parts.join(", and ")}.` : "";
+  if (fromHold > 0 && released > 0) note += ` The rest of the hold (${money(released)}) was released.`;
+  const later = num(hold.balancePaidAmount);
+  if (later > 0) {
+    note += {
+      customer_paid: ` The unpaid ${money(later)} was paid later by the customer.`,
+      admin_retry: ` The unpaid ${money(later)} was later charged to a saved card.`,
+      marked_paid: ` The unpaid ${money(later)} was later recorded as paid${hold.balanceNote ? ` (${hold.balanceNote})` : ""}.`,
+    }[hold.balanceResolution] || ` ${money(later)} was paid later.`;
+  }
+  if (num(hold.waivedAmount) > 0) note += ` ${money(hold.waivedAmount)} that could not be collected was waived.`;
+  return note.trim();
+}
+
+export function buildOverageInvoiceData(order) {
+  const orderNo = orderNumberOf(order);
+  const tag = String(orderNo).replace(/[^A-Za-z0-9]/g, "");
+  const customer = order.user && typeof order.user === "object" ? order.user : {};
+  const company = order.company && typeof order.company === "object" ? order.company : null;
+  const provider = order.to_id && typeof order.to_id === "object" ? order.to_id : {};
+  const hold = order.overageHold || {};
+  const overage = num(order.overageAmount);
+  const tons = num(order.overageTons);
+  const rate = num(order.overagePerTon);
+  const weight = num(order.actualWeight);
+  const included = num(order.includedTons);
+  const tax = Math.max(0, num(order.overageTax));
+  const waived = num(hold.waivedAmount);
+  const total = overage + tax - waived;
+  const collected = num(hold.capturedAmount) + num(hold.extraChargeAmount) + num(hold.balancePaidAmount);
+  const failed = String(order.overageStatus || "") === "payment_failed";
+  const paid = Math.min(total, collected);
+  const due = Math.max(0, Math.round((total - paid) * 100) / 100);
+  const T = (k) => ({ statusColor: TONE[k].color, statusBg: TONE[k].bg });
+  const m = due > 0
+    ? { ...T("due"), key: "due", status: failed ? "Payment failed" : "Balance due", paidLabel: "Paid", amountPaid: paid, refunded: 0, balanceDue: due,
+        headlineLabel: "Balance due", headlineAmount: due,
+        statusNote: `We could not collect ${money(due)} of this extra weight charge from the card. Please update your payment method.` }
+    : { ...T("paid"), key: "paid", status: "Paid", paidLabel: "Paid", amountPaid: total, refunded: 0, balanceDue: 0,
+        headlineLabel: num(hold.extraChargeAmount) > 0 ? "Paid (hold + card)" : "Paid from the extra weight hold", headlineAmount: total,
+        statusNote: overagePaidNote(hold) };
+  const why = [
+    weight ? `Scale weight ${weight} t` : "",
+    included ? `${included} t included` : "",
+    tons ? `${tons} t extra${rate ? ` × ${money(rate)}/t` : ""}` : "",
+  ].filter(Boolean).join(" · ");
+  const issued = order.weightRecordedAt || hold.settledAt || order.updatedAt || new Date();
+  return {
+    ...PLATFORM,
+    invoiceNumber: `INV-${tag}-W`,
+    issueDate: fmtDate(issued),
+    dueDate: fmtDate(issued),
+    paymentStatusKey: m.key,
+    customerName: company?.companyName || personName(customer) || "Customer",
+    customerEmail: company?.email || customer.email || "",
+    customerPhone: company?.phone || customer.phone || "",
+    customerAddress: company?.address || order.address || "",
+    orderNumber: orderNo,
+    serviceAddress: order.address || "",
+    items: [{
+      description: `Weight overage for order #${orderNo}${why ? ` (${why})` : ""}`,
+      quantity: tons ? String(tons) : "1",
+      unitPrice: money(rate || overage),
+      amount: money(overage),
+    }],
+    subtotal: money(overage),
+    taxRate: tax > 0 && overage > 0 ? `${((tax / overage) * 100).toFixed(2)}%` : "0%",
+    tax: money(tax),
+    discount: waived > 0 ? money(waived) : "",
+    total: money(total),
+    ...moneyVars(m),
+    paymentMethod: "Card (Stripe)",
+    notes: [
+      `Extra weight charge for order #${orderNo}. The dumpster was weighed at the landfill after pickup${order.scaleSlipImage ? " (scale slip on file)" : ""}.`,
+      provider && personName(provider) ? `Service provider: ${personName(provider)}` : "",
+    ].filter(Boolean).join(" · "),
+  };
+}
+
 /** Template variables for a customer order. docType: "invoice" | "receipt". */
 export function buildOrderInvoiceData(order, { docType = "invoice", billingDueDate = null } = {}) {
   const orderNo = orderNumberOf(order);
@@ -263,15 +355,32 @@ export function buildOrderInvoiceData(order, { docType = "invoice", billingDueDa
   }
 
   const subtotal = base + components;
+  // Part of the extra weight fee waived after a failed collection.
+  const waivedOverage = Math.max(0, num(order.overageHold?.waivedAmount));
   // Sales tax actually charged: at checkout (stored from the Stripe hold)
   // plus any tax on the weight overage (order.overageTax).
   const checkoutTax = Math.max(0, num(order.metadata?.taxAmount));
   const overageTax = Math.max(0, num(order.overageTax));
   const tax = checkoutTax + overageTax;
-  const total = subtotal + tax;
+  const total = subtotal + tax - waivedOverage;
   const method = String(order.payment_type || "stripe").toLowerCase();
   const dueDate = fmtDate(billingDueDate || order.start_date || order.createdAt);
   const m = orderMoney(order, total, method, dueDate);
+  // Extra weight fee that could not be collected from the card is still due.
+  if (String(order.overageStatus || "") === "payment_failed" && m.key !== "refunded") {
+    const h = order.overageHold || {};
+    const collected = num(h.capturedAmount) + num(h.extraChargeAmount) + num(h.balancePaidAmount);
+    const unpaid = Math.max(0, Math.round((overage + overageTax - collected) * 100) / 100);
+    if (unpaid > 0) {
+      m.amountPaid = Math.max(0, num(m.amountPaid) - unpaid);
+      m.balanceDue = num(m.balanceDue) + unpaid;
+      m.headlineLabel = "Balance due";
+      m.headlineAmount = m.balanceDue;
+      m.statusColor = TONE.due.color;
+      m.statusBg = TONE.due.bg;
+      m.statusNote = `${money(unpaid)} of the extra weight fee could not be charged to the card and is still due. See the separate extra weight invoice.`;
+    }
+  }
 
   return {
     ...PLATFORM,
@@ -289,7 +398,7 @@ export function buildOrderInvoiceData(order, { docType = "invoice", billingDueDa
     subtotal: money(subtotal),
     taxRate: tax > 0 && subtotal > 0 ? `${((tax / subtotal) * 100).toFixed(2)}%` : "0%",
     tax: money(tax),
-    discount: "",
+    discount: waivedOverage > 0 ? money(waivedOverage) : "",
     total: money(total),
     ...moneyVars(m),
     paymentMethod:

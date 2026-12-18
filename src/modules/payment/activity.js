@@ -57,6 +57,18 @@ function overageReason(o, hold) {
   return "No extra weight was charged.";
 }
 
+function overageChargeReason(o, hold) {
+  const w = num(o.actualWeight), inc = num(o.includedTons), t = num(o.overageTons), rate = num(o.overagePerTon);
+  const parts = [];
+  if (w && inc) parts.push(`scale weight ${w} t, ${inc} t included`);
+  if (t) parts.push(`${t} t extra${rate ? ` at $${rate}/t` : ""}`);
+  let s = parts.length ? `Dumpster was over its weight limit: ${parts.join(", ")}.` : "Dumpster was over its weight limit.";
+  if (num(hold.amount) > 0 && num(hold.capturedAmount) > 0) s += ` Taken from the $${num(hold.amount).toFixed(2)} extra weight hold.`;
+  if (num(hold.extraChargeAmount) > 0) s += ` $${num(hold.extraChargeAmount).toFixed(2)} more was charged to the card.`;
+  if (num(o.overageTax) > 0) s += ` Includes $${num(o.overageTax).toFixed(2)} sales tax.`;
+  return s + " Added to the order and on a separate invoice.";
+}
+
 export function entriesForOrder(o) {
   const out = [];
   const m = o.metadata || {};
@@ -79,7 +91,7 @@ export function entriesForOrder(o) {
   if (!isInvoice && price > 0 && (o.paymentId || isWallet)) {
     if (isWallet) {
       if (charged) {
-        out.push({ ...base, id: `${o._id}:charge`, date: firstDate(m.acceptedAt, o.createdAt), kind: "charge", direction: "out", amount: price, title: "Paid from wallet", reason: "Taken from your wallet when a provider accepted.", status: "charged", method });
+        out.push({ ...base, id: `${o._id}:charge`, date: firstDate(m.acceptedAt, m.matchedAt, o.createdAt), kind: "charge", direction: "out", amount: price, title: "Paid from wallet", reason: "Taken from your wallet when a provider accepted.", status: "charged", method });
       } else if (o.status === "pending") {
         out.push({ ...base, id: `${o._id}:pending`, date: placedAt, kind: "hold", direction: "hold", amount: price, title: "Waiting for a provider", reason: "Your wallet is charged only when a provider accepts.", status: "on_hold", method });
       }
@@ -101,7 +113,7 @@ export function entriesForOrder(o) {
         method,
       });
       if (charged) {
-        out.push({ ...base, id: `${o._id}:charge`, date: firstDate(m.acceptedAt, m.capturedAt, o.updatedAt, o.createdAt), kind: "charge", direction: "out", amount: price, title: "Card charged", reason: "A provider accepted, so the hold was charged.", status: "charged", method });
+        out.push({ ...base, id: `${o._id}:charge`, date: firstDate(m.acceptedAt, m.matchedAt, m.capturedAt, o.overageHold?.authorizedAt, o.updatedAt, o.createdAt), kind: "charge", direction: "out", amount: price, title: "Card charged", reason: "A provider accepted, so the hold was charged.", status: "charged", method });
       } else if (o.status === "cancelled" && reversal !== "refunded") {
         // 2. Released (never charged).
         const failed = reversal === "reversal_failed";
@@ -149,8 +161,41 @@ export function entriesForOrder(o) {
       method: "card",
     });
     const captured = num(hold.capturedAmount) + num(hold.extraChargeAmount);
+    const settledOn = firstDate(hold.settledAt, hold.releasedAt, o.updatedAt);
     if (captured > 0) {
-      out.push({ ...base, id: `${o._id}:overage-charge`, date: firstDate(hold.settledAt, hold.releasedAt, o.updatedAt), kind: "overage_charge", direction: "out", amount: captured, title: "Extra weight charged", reason: `Dumpster was over its weight limit${o.overageTons ? ` by ${o.overageTons} tons` : ""}.`, status: hold.status === "payment_failed" ? "failed" : "charged", method: "card" });
+      out.push({ ...base, id: `${o._id}:overage-charge`, date: settledOn, kind: "overage_charge", direction: "out", amount: captured, title: "Extra weight charged", reason: overageChargeReason(o, hold), invoiceType: "overage", status: "charged", method: "card" });
+    }
+    // Part (or all) of the extra weight charge could not be collected.
+    const owed = Math.round((num(o.overageAmount) + num(o.overageTax) - captured) * 100) / 100;
+    const balanceClosed = Boolean(hold.balanceResolution);
+    if ((hold.status === "payment_failed" || balanceClosed) && owed > 0) {
+      out.push({
+        ...base,
+        id: `${o._id}:overage-unpaid`,
+        date: settledOn,
+        kind: "overage_charge",
+        direction: "out",
+        amount: owed,
+        title: balanceClosed ? "Extra weight payment failed (closed later)" : "Extra weight payment failed",
+        reason: balanceClosed
+          ? `We could not charge $${owed.toFixed(2)} of the extra weight fee when the job was completed. See the entry below for how it was closed.`
+          : `We could not charge $${owed.toFixed(2)} of the extra weight fee to your card${captured > 0 ? ` (the other $${captured.toFixed(2)} was taken from the hold)` : ""}. Use "Pay balance" on the order to pay it with another card.`,
+        invoiceType: "overage",
+        status: balanceClosed ? "closed" : "failed",
+        method: "card",
+      });
+    }
+    const balanceDate = firstDate(hold.balanceResolvedAt, settledOn);
+    if (num(hold.balancePaidAmount) > 0) {
+      const how = {
+        customer_paid: "You paid the unpaid extra weight balance.",
+        admin_retry: "BINS APP support charged the unpaid extra weight balance to your saved card.",
+        marked_paid: "BINS APP support recorded the unpaid extra weight balance as paid.",
+      }[hold.balanceResolution] || "The unpaid extra weight balance was paid.";
+      out.push({ ...base, id: `${o._id}:overage-balance`, date: balanceDate, kind: "overage_charge", direction: "out", amount: num(hold.balancePaidAmount), title: "Extra weight balance paid", reason: `${how} Nothing more is due.`, invoiceType: "overage", status: "charged", method: hold.balanceResolution === "marked_paid" ? "other" : "card" });
+    }
+    if (num(hold.waivedAmount) > 0) {
+      out.push({ ...base, id: `${o._id}:overage-waived`, date: balanceDate, kind: "overage_charge", direction: "in", amount: num(hold.waivedAmount), title: "Extra weight balance waived", reason: "BINS APP support waived the unpaid extra weight balance. Nothing more is due.", invoiceType: "overage", status: "waived", method: "card" });
     }
     const releasedPart = Math.max(0, num(hold.amount) - num(hold.capturedAmount));
     if (["released", "settled", "expired"].includes(hold.status) && releasedPart > 0) {
@@ -207,7 +252,7 @@ export async function getPaymentActivity(userId, query = {}) {
 
   const [orders, txns] = await Promise.all([
     Order.find({ user: uid, isDeleted: { $ne: true } })
-      .select("orderNumber service_type price total_price paymentId payment_type status refunded metadata overageHold overageTons createdAt updatedAt")
+      .select("orderNumber service_type price total_price paymentId payment_type status refunded metadata overageHold overageTons overageAmount overageTax actualWeight includedTons overagePerTon createdAt updatedAt")
       .sort({ createdAt: -1 })
       .limit(500)
       .lean(),

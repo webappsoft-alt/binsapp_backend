@@ -79,9 +79,16 @@ export const sendNotification = async ({
     if (fcmtoken) {
       // FCM data values must all be strings; include navigation fields so a tap
       // can route to the order/inbox even when the OS renders the notification.
-      const dataPayload = {
-        ...(metadata && typeof metadata === "object" ? metadata : {}),
-      };
+      // FCM data values must all be strings: numbers / booleans are turned into
+      // strings, objects into JSON, empty values are left out. (A single number
+      // used to make the whole push fail, e.g. the overage notifications.)
+      const dataPayload = {};
+      if (metadata && typeof metadata === "object") {
+        for (const [key, value] of Object.entries(metadata)) {
+          if (value === null || value === undefined) continue;
+          dataPayload[key] = typeof value === "object" ? JSON.stringify(value) : String(value);
+        }
+      }
       if (order) {
         dataPayload.order = order.toString();
         dataPayload.orderId = order.toString();

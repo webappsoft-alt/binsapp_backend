@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import {
   NotFoundError,
   UnauthorizedError,
@@ -16,6 +17,7 @@ import logger from "../../config/logger.js";
 class RatingService {
   async getRatingById(ratingId) {
     try {
+      if (!mongoose.isValidObjectId(ratingId)) throw new NotFoundError("Rating not found.");
       const rating = await Rating.findById(ratingId)
         .populate("user", "name email phone profilePicture role type address createdAt")
         .populate("to_id", "name comp_name email phone profilePicture role type address comp_address")
@@ -23,7 +25,7 @@ class RatingService {
           path: "order",
           populate: [
             { path: "to_id", select: "name comp_name email phone" },
-            { path: "user_id", select: "name email phone" },
+            { path: "user", select: "name email phone" },
           ],
         })
         .lean();

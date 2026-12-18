@@ -57,6 +57,8 @@ const notificationSchema = new mongoose.Schema({
       "payment_hold_failed",
       "overage_hold_released",
       "overage_payment_failed",
+      "overage_hold_updated",
+      "overage_balance_paid",
     ],
   },
   order: { type: mongoose.Schema.Types.ObjectId, ref: "Order" },

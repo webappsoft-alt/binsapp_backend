@@ -3,6 +3,9 @@ import mongoose from "mongoose";
 import User from "../../models/User.js";
 import Message from "../../models/Message.js";
 
+// Chat payloads carry who sent/received a message, not their whole User record.
+const CHAT_USER_FIELDS = "name comp_name email phone profilePicture image role";
+
 /**
  * Service to get all conversations for a user with pagination and population
  * @param {string} userId - The ID of the user whose conversations to retrieve
@@ -266,7 +269,11 @@ export async function getConversationMessages(
       conversation_Id._id,
     ).populate({
       path: "messages",
-      populate: { path: ["senderId", "receiverId"] },
+      // Only who sent / received it, never the whole User record.
+      populate: [
+        { path: "senderId", select: CHAT_USER_FIELDS },
+        { path: "receiverId", select: CHAT_USER_FIELDS },
+      ],
     });
 
     if (!conversationWithMessages) {
@@ -377,6 +384,7 @@ export async function getAllConversationsbyAdmin(options = {}, userId) {
         path: "lastMessage",
         populate: {
           path: "senderId",
+          select: CHAT_USER_FIELDS,
         },
       });
     } else {
@@ -516,7 +524,10 @@ export async function getConversationMessagesByAdmin(
       conversation_Id._id,
     ).populate({
       path: "messages",
-      populate: [{ path: "senderId" }, { path: "receiverId" }],
+      populate: [
+        { path: "senderId", select: CHAT_USER_FIELDS },
+        { path: "receiverId", select: CHAT_USER_FIELDS },
+      ],
     });
 
     if (!conversationWithMessages) {

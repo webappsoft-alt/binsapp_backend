@@ -61,8 +61,10 @@ const router = express.Router();
  *       500:
  *         description: Internal server error
  */
-router.get("/", getALLRatings);
-router.get("/detail/:id", getRatingById);
+// Admin only: the list carries reviewer / provider phone and email.
+router.get("/", authenticate, admin, getALLRatings);
+// Admin only: returns reviewer / provider / customer contact details.
+router.get("/detail/:id", authenticate, admin, getRatingById);
 
 /**
  * @swagger

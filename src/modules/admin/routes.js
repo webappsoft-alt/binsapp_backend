@@ -44,6 +44,11 @@ import {
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { authenticate, admin } from "../../middlewares/auth.js";
+import {
+  adminDriverThreads,
+  adminGetDriverMessages,
+  adminSendDriverMessage,
+} from "../assign_order/driverChat.js";
 import { getSidebarCounts, getDashboardSummary } from "./sidebarCounts.js";
 import { validate } from "../../middlewares/validate.js";
 import {
@@ -2253,6 +2258,10 @@ router.put("/notification-settings", authenticate, admin, updateNotificationSett
 
 // Admin chat: one paginated list of conversations + everyone the admin can message
 router.get("/chat-directory", authenticate, admin, getChatDirectory);
+// Driver <-> provider chats (read every thread, reply as BINS)
+router.get("/driver-chats", authenticate, admin, adminDriverThreads);
+router.get("/driver-chats/:operatorId/:driverId/messages", authenticate, admin, adminGetDriverMessages);
+router.post("/driver-chats/:operatorId/:driverId/messages", authenticate, admin, adminSendDriverMessage);
 // Customer / owner details: saved Stripe cards + Stripe Connect account and business details
 router.get("/users/:id/stripe", authenticate, admin, getUserStripe);
 // Customer / owner details: logins & devices (sign out one device, everywhere, or delete a record)

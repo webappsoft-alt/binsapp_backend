@@ -6,32 +6,40 @@
  * Two price phases: "early_bird" (now) and "standard" (after the national
  * marketing campaign starts — switched in admin). An item with no price for
  * the current phase can't be bought online (buyer is asked to contact us).
+ *
+ * Dec 18 2026 (client correction): the booth prices we showed as "regular"
+ * are the VIP pre-national-launch prices and must NOT be discounted again.
+ * Both phases charge the VIP price until the national schedule is approved.
+ * `national` = the PROPOSED national rate — internal only, never sent to the
+ * website and never advertised as a regular price or a saving.
  */
 
 export const EXPO_EVENT_NAME = "BINS APP Expo — Orlando, March 6, 2027";
 
 /** Numbered booths on the floor plan (must match the website's plan). */
 export const BOOTH_CATEGORIES = {
-  standard: { label: "Standard Booth", size: "10×10", prefix: "B", count: 72, early_bird: 1250, standard: 1750 },
-  premium: { label: "Premium Booth", size: "10×20", prefix: "P", count: 16, early_bird: 2000, standard: 2750 },
-  manufacturer: { label: "Featured Manufacturer Showcase", size: "20×20", prefix: "M", count: 10, early_bird: 4250, standard: 5500 },
+  standard: { label: "Standard Booth", size: "10×10", prefix: "B", count: 72, early_bird: 1750, standard: 1750, national: 2500 },
+  premium: { label: "Premium Booth", size: "10×20", prefix: "P", count: 16, early_bird: 2750, standard: 2750, national: 3750 },
+  manufacturer: { label: "Featured Manufacturer Showcase", size: "20×20", prefix: "M", count: 10, early_bird: 5500, standard: 5500, national: 7500 },
   equipment: { label: "Premium Equipment Showcase Sponsorship", size: "Venue footprint pending confirmation", prefix: "E", count: 6, early_bird: null, standard: null },
   // Client email (final): PS1–PS6 are 10×20 Portable Sanitation booths.
-  sanitation: { label: "Portable Sanitation Booth", size: "10×20", prefix: "PS", count: 6, early_bird: 2000, standard: 2750 },
+  sanitation: { label: "Portable Sanitation Booth", size: "10×20", prefix: "PS", count: 6, early_bird: 2750, standard: 2750, national: 3750 },
 };
 
 export const EQUIPMENT_SPOTS = {
-  E1: { label: "Premier Equipment Showcase", size: "Venue footprint pending confirmation", early_bird: 15000, standard: 15000 },
-  E2: { label: "Premier Equipment Showcase", size: "Venue footprint pending confirmation", early_bird: 15000, standard: 15000 },
-  E3: { label: "Featured Equipment Sponsor", size: "Venue footprint pending confirmation", early_bird: 10000, standard: 10000 },
-  E4: { label: "Featured Equipment Sponsor", size: "Venue footprint pending confirmation", early_bird: 10000, standard: 10000 },
-  E5: { label: "Equipment Showcase Partner", size: "Venue footprint pending confirmation", early_bird: 7500, standard: 7500 },
-  E6: { label: "Equipment Showcase Partner", size: "Venue footprint pending confirmation", early_bird: 7500, standard: 7500 },
+  E1: { label: "Premier Equipment Showcase", size: "Venue footprint pending confirmation", early_bird: 15000, standard: 15000, national: 20000 },
+  E2: { label: "Premier Equipment Showcase", size: "Venue footprint pending confirmation", early_bird: 15000, standard: 15000, national: 20000 },
+  E3: { label: "Featured Equipment Sponsor", size: "Venue footprint pending confirmation", early_bird: 10000, standard: 10000, national: 15000 },
+  E4: { label: "Featured Equipment Sponsor", size: "Venue footprint pending confirmation", early_bird: 10000, standard: 10000, national: 15000 },
+  E5: { label: "Equipment Showcase Partner", size: "Venue footprint pending confirmation", early_bird: 7500, standard: 7500, national: 10000 },
+  E6: { label: "Equipment Showcase Partner", size: "Venue footprint pending confirmation", early_bird: 7500, standard: 7500, national: 10000 },
 };
 
 /**
  * Sponsorship packages — proposed corporate pricing (same price in both
  * phases), except the Pavilion which has founding / regular rates.
+ * Client (Dec 18 2026): sponsorship rates stay unchanged until a separate
+ * sponsorship schedule is approved.
  * - limit: fixed number that can be sold (Title 1, Platinum 2, Pavilion 1)
  * - adjustable: quantity is set by admin (ExpoConfig.sponsorLimits); null there
  *   = only limited by the booths it needs
@@ -85,8 +93,8 @@ export function priceFor(item, phase) {
 
 /** Public catalog for the website. */
 export const EARLY_BIRD_DEFAULTS = {
-  headline: "Limited-time founding exhibitor pricing!",
-  subline: "Secure your booth today before regular rates take effect. Prime locations are limited — reserve your space early!",
+  headline: "Exclusive VIP pre-national-launch pricing",
+  subline: "A personal invitation to become one of our founding exhibitors and sponsors, before our national marketing campaign begins.",
 };
 
 /**

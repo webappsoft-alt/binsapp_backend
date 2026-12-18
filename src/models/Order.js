@@ -98,7 +98,7 @@ const orderSchema = new mongoose.Schema(
     transferId: String,
     // Provider payout state for completed card orders (see utils/providerPayout.js).
     payout: {
-      status: { type: String, enum: ["paid", "failed", "retrying", null], default: null },
+      status: { type: String, enum: ["paid", "failed", "retrying", "awaiting_invoice", null], default: null },
       reason: { type: String, default: "" },
       attempts: { type: Number, default: 0 },
       lastAttemptAt: { type: Date, default: null },
@@ -587,6 +587,21 @@ const orderSchema = new mongoose.Schema(
           extraChargeAmount: { type: Number, default: 0 },
           extraChargePaymentId: { type: String, default: null },
           unpaidAmount: { type: Number, default: 0 },
+          // Card that paid the part above the hold when it was not the hold card.
+          extraChargePaymentMethodId: { type: String, default: null },
+          // Balance after a failed collection (utils/overageBalance.js):
+          // paid by the customer ("Pay balance"), retried / marked paid / waived by admin.
+          balancePaidAmount: { type: Number, default: 0 },
+          balancePaymentId: { type: String, default: null },
+          waivedAmount: { type: Number, default: 0 },
+          balanceResolution: {
+            type: String,
+            enum: [null, "customer_paid", "admin_retry", "marked_paid", "waived"],
+            default: null,
+          },
+          balanceResolvedAt: { type: Date, default: null },
+          balanceResolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+          balanceNote: { type: String, default: "" },
           releasedAt: { type: Date, default: null },
           settledAt: { type: Date, default: null },
           failureMessage: { type: String, default: "" },

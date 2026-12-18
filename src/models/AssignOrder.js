@@ -68,6 +68,21 @@ const SubUserDeatail = new Schema(
       type: Date,
       default: null,
     },
+    // Driver portal sign-ins (each time the driver opens a job link). Newest
+    // first, capped at 30. Shown to the driver's provider and to admins.
+    loginHistory: {
+      type: [
+        {
+          at: { type: Date, default: Date.now },
+          lastSeenAt: { type: Date, default: Date.now },
+          ip: { type: String, default: "" },
+          userAgent: { type: String, default: "" },
+          assignOrder: { type: Schema.Types.ObjectId, ref: "AssignOrder", default: null },
+          orderId: { type: Schema.Types.ObjectId, ref: "Order", default: null },
+        },
+      ],
+      default: [],
+    },
     location: {
       type: {
         type: String,

@@ -11,6 +11,11 @@ import {
   createFixHoldIntent,
   confirmFixHold,
 } from "../../utils/overageHold.js";
+import {
+  startBalancePayment,
+  confirmBalancePayment,
+  adminBalanceAction,
+} from "../../utils/overageBalance.js";
 
 const router = express.Router();
 
@@ -81,6 +86,51 @@ router.post("/:orderId/fix/confirm", authenticate, validate(fixConfirmSchema), a
     if (error) return res.status(400).json({ success: false, message: "Invalid order id" });
     const data = await confirmFixHold(req.user._id, req.params.orderId, req.body.paymentId);
     res.status(200).json({ success: true, message: "Card hold updated", data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Extra weight balance after a failed collection (utils/overageBalance.js).
+// Customer "Pay balance": saved card (paymentMethodId) or new card (Stripe form).
+const balanceStartSchema = Joi.object({ paymentMethodId: Joi.string().pattern(/^pm_/).max(255).allow(null, "") });
+const balanceConfirmSchema = Joi.object({ paymentId: Joi.string().pattern(/^pi_/).max(255).required() });
+const balanceAdminSchema = Joi.object({
+  action: Joi.string().valid("retry", "mark_paid", "waive").required(),
+  note: Joi.string().allow("").max(500),
+});
+
+router.post("/:orderId/balance", authenticate, validate(balanceStartSchema), async (req, res, next) => {
+  try {
+    const { error } = orderIdParam.validate(req.params);
+    if (error) return res.status(400).json({ success: false, message: "Invalid order id" });
+    const data = await startBalancePayment(req.user._id, req.params.orderId, {
+      paymentMethodId: req.body?.paymentMethodId || null,
+    });
+    res.status(200).json({ success: true, message: data.paid ? "Balance paid" : "Payment started", data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:orderId/balance/confirm", authenticate, validate(balanceConfirmSchema), async (req, res, next) => {
+  try {
+    const { error } = orderIdParam.validate(req.params);
+    if (error) return res.status(400).json({ success: false, message: "Invalid order id" });
+    const data = await confirmBalancePayment(req.user._id, req.params.orderId, req.body.paymentId);
+    res.status(200).json({ success: true, message: "Balance paid", data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/admin/:orderId/balance", authenticate, admin, validate(balanceAdminSchema), async (req, res, next) => {
+  try {
+    const { error } = orderIdParam.validate(req.params);
+    if (error) return res.status(400).json({ success: false, message: "Invalid order id" });
+    const data = await adminBalanceAction(req.user._id, req.params.orderId, req.body);
+    const msg = { retry: "Card charged", mark_paid: "Marked as paid", waive: "Balance waived" }[req.body.action];
+    res.status(200).json({ success: true, message: msg, data });
   } catch (err) {
     next(err);
   }

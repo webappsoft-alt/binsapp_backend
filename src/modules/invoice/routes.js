@@ -10,6 +10,7 @@ import firebaseAdmin from "../../config/firebase.js";
 import logger from "../../config/logger.js";
 import {
   buildOrderInvoiceData,
+  buildOverageInvoiceData,
   buildBillingInvoiceData,
   renderInvoice,
 } from "../../utils/invoiceRenderer.js";
@@ -17,7 +18,7 @@ import {
 /**
  * Invoices rendered with the admin-selected default invoice template.
  *
- *   GET  /invoice/order/:id?type=invoice|receipt   → { html, subject, invoiceNumber, template }
+ *   GET  /invoice/order/:id?type=invoice|receipt|overage   → { html, subject, invoiceNumber, template }
  *   GET  /invoice/billing/:id                      → same, for a commercial billing record
  *   POST /invoice/order/:id/email   { to?, type? } → emails the rendered invoice
  *   POST /invoice/billing/:id/email { to? }
@@ -73,12 +74,23 @@ function assertBillingAccess(user, record) {
   throw new ForbiddenError("You can't view this invoice");
 }
 
-const docTypeOf = (v) => (String(v || "").toLowerCase() === "receipt" ? "receipt" : "invoice");
+const docTypeOf = (v) => {
+  const t = String(v || "").toLowerCase();
+  return t === "receipt" || t === "overage" ? t : "invoice";
+};
 
 async function orderInvoice(req) {
   const order = await loadOrder(req.params.id);
   assertOrderAccess(req.user, order);
   const docType = docTypeOf(req.query.type || req.body?.type);
+  // Separate invoice for the weight overage cut from the extra-weight hold.
+  if (docType === "overage") {
+    if (!(Number(order.overageAmount) > 0)) {
+      throw new BadRequestError("This order has no extra weight charge.");
+    }
+    const data = buildOverageInvoiceData(order);
+    return { order, data, rendered: await renderInvoice(data) };
+  }
   // Invoice-terms orders: use the company bill's due date (net terms) so the
   // receipt and the billing invoice never show two different dates.
   let billingDueDate = null;

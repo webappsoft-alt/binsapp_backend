@@ -1600,9 +1600,19 @@ class adminService {
     if (status === 'in_process') {
       andConditions.push({ status: { $in: ['pending', 'accepted'] }, refunded: { $ne: true } });
     } else if (status === 'on_hold') {
-      andConditions.push({ status: 'completed', transfer: { $ne: true }, refunded: { $ne: true } });
+      // Provider not paid yet, or an extra weight share is still owed (utils/providerPayout.js).
+      andConditions.push({
+        status: 'completed',
+        refunded: { $ne: true },
+        $or: [{ transfer: { $ne: true } }, { 'metadata.overagePayoutsOwed.0': { $exists: true } }],
+      });
     } else if (status === 'released') {
-      andConditions.push({ status: 'completed', transfer: true, refunded: { $ne: true } });
+      andConditions.push({
+        status: 'completed',
+        transfer: true,
+        refunded: { $ne: true },
+        'metadata.overagePayoutsOwed.0': { $exists: false },
+      });
     } else if (status === 'refunded') {
       andConditions.push({ $or: [{ status: 'cancelled' }, { refunded: true }] });
     }
@@ -1694,7 +1704,8 @@ class adminService {
       if (ord.refunded || ord.status === 'cancelled') {
         paymentStatus = 'refunded';
       } else if (ord.status === 'completed') {
-        if (ord.transfer) {
+        const owesOverage = Array.isArray(ord.metadata?.overagePayoutsOwed) && ord.metadata.overagePayoutsOwed.length > 0;
+        if (ord.transfer && !owesOverage) {
           paymentStatus = 'released';
         } else {
           paymentStatus = 'on_hold';
@@ -1725,7 +1736,7 @@ class adminService {
         .populate('portaPotty', 'name price user')
         .lean(),
       Order.countDocuments(filterQuery),
-      Order.find({}, 'price driveaway cancelation status transfer refunded').lean(),
+      Order.find({}, 'price driveaway cancelation status transfer refunded metadata.overagePayoutsOwed').lean(),
     ]);
 
     const totalPages = totalOrders === 0 ? 0 : Math.ceil(totalOrders / parsedLimit);

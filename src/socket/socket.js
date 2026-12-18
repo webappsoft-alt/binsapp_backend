@@ -26,9 +26,8 @@ import { sendOrderEmailToUser } from "../utils/emailservice.js";
 import { isValidObjectId } from "../utils/_idvalidationhelper.js";
 import { AssignOrder, SubUserDetail } from "../models/AssignOrder.js";
 import {
-  markPayoutPaid,
-  payoutIdempotencyKey,
   recordPayoutFailure,
+  sendProviderPayout,
 } from "../utils/providerPayout.js";
 import { ForbiddenError } from "../utils/apiError.js";
 import JobEvent from "../models/JobEvent.js";
@@ -74,6 +73,11 @@ import Support from "../models/Support.js";
 import JunkRemoval from "../models/JunkRemoval.js";
 import TreeRemoval from "../models/TreeRemoval.js";
 import { formatOrderPayload, PRICING_ROLES } from "../utils/orderPricing.js";
+import {
+  CHAT_SENDER_FIELDS,
+  forCustomerSocket,
+  forProviderSocket,
+} from "../utils/publicUserFields.js";
 import {
   buildDustbinMatchQuery,
   buildServiceQueryForType,
@@ -725,7 +729,7 @@ export const initSocket = (server) => {
           io.to(targetOpSocket).emit("order:reassigned_to", {
             success: true,
             message: "New order assigned by admin",
-            order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
           });
         }
 
@@ -2604,7 +2608,7 @@ export const initSocket = (server) => {
             success: true,
             title: copy.callback.title,
             message: copy.callback.message,
-            order: formatOrderPayload(request, PRICING_ROLES.CUSTOMER),
+            order: forCustomerSocket(formatOrderPayload(request, PRICING_ROLES.CUSTOMER)),
           });
 
           const notificationPromises = [];
@@ -3669,7 +3673,7 @@ export const initSocket = (server) => {
             "update-request-rentee",
             {
               success: true,
-              order: formatOrderPayload(matchedOrder, PRICING_ROLES.CUSTOMER),
+              order: forCustomerSocket(formatOrderPayload(matchedOrder, PRICING_ROLES.CUSTOMER)),
               title: matchCopy.customer.title,
               message: matchCopy.customer.description,
             },
@@ -3677,7 +3681,7 @@ export const initSocket = (server) => {
 
           io.to(`user_${senderId}`).emit("update-request-renter", {
             success: true,
-            order: formatOrderPayload(matchedOrder, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(matchedOrder, PRICING_ROLES.OWNER)),
             orderId: matchedOrder._id.toString(),
             navigate: true,
             title: matchCopy.operator.title,
@@ -3784,7 +3788,7 @@ export const initSocket = (server) => {
             io.to(`user_${senderId}`).emit("operator:assign-driver-prompt", {
               success: true,
               orderId: matchedOrder._id.toString(),
-              order: formatOrderPayload(matchedOrder, PRICING_ROLES.OWNER),
+              order: forProviderSocket(formatOrderPayload(matchedOrder, PRICING_ROLES.OWNER)),
               driversData: operatorDriversData,
               title: "Assign Driver",
               message:
@@ -3794,7 +3798,7 @@ export const initSocket = (server) => {
 
           return callback({
             success: true,
-            order: formatOrderPayload(matchedOrder, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(matchedOrder, PRICING_ROLES.OWNER)),
             orderId: matchedOrder._id.toString(),
             navigate: true,
             driverAssignmentRequired: true,
@@ -3954,7 +3958,7 @@ export const initSocket = (server) => {
             "accept-order-renter",
             {
               success: true,
-              order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+              order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
               title: powCopy.operator.title,
               message: powCopy.operator.description,
             },
@@ -3962,7 +3966,7 @@ export const initSocket = (server) => {
 
           io.to(`user_${senderId}`).emit("accept-order-rentee", {
             success: true,
-            order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+            order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
             title: powCopy.customer.title,
             message: powCopy.customer.description,
           });
@@ -3974,7 +3978,7 @@ export const initSocket = (server) => {
           if (typeof callback === "function") {
             callback({
               success: true,
-              order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+              order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
               title: powCopy.customer.title,
               message: powCopy.customer.description,
             });
@@ -4418,7 +4422,7 @@ export const initSocket = (server) => {
           if (typeof callback === "function") {
             callback({
               success: true,
-              order: formatOrderPayload(updatedOrder, PRICING_ROLES.CUSTOMER),
+              order: forCustomerSocket(formatOrderPayload(updatedOrder, PRICING_ROLES.CUSTOMER)),
               title: extensionCopy.customer.title,
               message: extensionCopy.customer.description,
             });
@@ -4451,7 +4455,7 @@ export const initSocket = (server) => {
           if (operatorId) {
             io.to(`user_${operatorId}`).emit("extend-order-renter", {
               success: true,
-              order: formatOrderPayload(updatedOrder, PRICING_ROLES.OWNER),
+              order: forProviderSocket(formatOrderPayload(updatedOrder, PRICING_ROLES.OWNER)),
               title: extensionCopy.operator.title,
               message: extensionCopy.operator.description,
             });
@@ -4637,7 +4641,7 @@ export const initSocket = (server) => {
 
           io.to(`user_${senderId}`).emit("proofofworkdone-order-renter", {
             success: true,
-            order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
             title: submitCopy.operator.title,
             message: submitCopy.operator.description,
           });
@@ -4645,7 +4649,7 @@ export const initSocket = (server) => {
             "proofofworkdone-order-rentee",
             {
               success: true,
-              order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+              order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
               title: submitCopy.customer.title,
               message: submitCopy.customer.description,
             },
@@ -4810,7 +4814,7 @@ export const initSocket = (server) => {
 
           io.to(`user_${senderId}`).emit("dropoff-order-renter", {
             success: true,
-            order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
             title: dropCopy.operator.title,
             message: dropCopy.operator.description,
           });
@@ -4818,7 +4822,7 @@ export const initSocket = (server) => {
             "dropoff-order-rentee",
             {
               success: true,
-              order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+              order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
               title: dropCopy.customer.title,
               message: dropCopy.customer.description,
             },
@@ -4885,6 +4889,29 @@ export const initSocket = (server) => {
             message: "Order not found.",
           });
           return;
+        }
+
+        // A dumpster / porta potty can only be completed after the provider
+        // dropped it off (drop-off photo). Same rule as "ready-to-pickup";
+        // commercial jobs and swap orders are left as they were.
+        if (status === "completed") {
+          const isRentalUnit = ["Dumbster", "Porta Potty"].includes(String(updatedSession.service_type || ""));
+          const isCommercialJob = Boolean(
+            updatedSession.company ||
+              updatedSession.companyId ||
+              updatedSession.jobSite ||
+              updatedSession.metadata?.source === "builder_offer" ||
+              updatedSession.metadata?.builderOfferId,
+          );
+          const isSwap = String(updatedSession.orderKind || "standard") !== "standard";
+          if (isRentalUnit && !isCommercialJob && !isSwap && !updatedSession.dropoffimage) {
+            callback({
+              success: false,
+              title: "Complete Job",
+              message: "Upload the drop-off photo first. A job can be completed only after the unit was dropped off.",
+            });
+            return;
+          }
         }
 
         // Mandatory Complete Job choice for orders carrying an overage hold:
@@ -5087,7 +5114,7 @@ export const initSocket = (server) => {
 
           io.to(`user_${senderId}`).emit("cancel-order-renter", {
             success: true,
-            order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
             title: cancelCopy.operator.title,
             message: cancelCopy.operator.description,
           });
@@ -5095,7 +5122,7 @@ export const initSocket = (server) => {
             "cancel-order-rentee",
             {
               success: true,
-              order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+              order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
               title: cancelCopy.customer.title,
               message: cancelCopy.customer.description,
             },
@@ -5109,7 +5136,7 @@ export const initSocket = (server) => {
             success: true,
             title: cancelCopy.operator.title,
             message: cancelCopy.operator.description,
-            order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
           });
           return;
         }
@@ -5177,89 +5204,29 @@ export const initSocket = (server) => {
           }).catch(() => {});
         }
 
-        // "Settled" means the owner has already been paid (transfer done).
-        // Capture now happens at accept-time, so paymentHoldStatus === "captured"
-        // alone must NOT short-circuit the payout transfer here.
-        const alreadySettled =
-          updatedSession.transfer === true || Boolean(updatedSession.builderOffer);
-
-        const { amount, privacyAmount } = computeSplit(updatedSession.price, {
-          driveaway: updatedSession.driveaway,
-          cancelation: updatedSession.cancelation,
-        });
-
+        // Provider payout (same rules as the driver flow and admin "Pay provider now"):
+        // wallet / builder-offer orders are skipped, company invoice orders wait
+        // for the invoice, card orders get a transfer tied to the customer's charge.
         let payoutFailureReason = null;
-        if (
-          !alreadySettled &&
-          updatedSession.payment_type !== "wallet" &&
-          updatedSession.paymentId
-        ) {
-          try {
-            const captureResult = await captureHold(updatedSession.paymentId);
-            if (!captureResult.success && !captureResult.alreadyCaptured) {
-              updatedSession.transfer = false;
-              logger.error(
-                "Capture failed on order completion",
-                captureResult.message,
-              );
-              payoutFailureReason = `Customer payment could not be captured: ${captureResult.message || "unknown"}`;
-            } else if (!updatedSession.to_id?.accountId) {
-              payoutFailureReason = "The provider has no Stripe account connected.";
-            } else if (
-              updatedSession.to_id?.accountId &&
-              !updatedSession.transfer
-            ) {
-              const transfer = await stripeClient.transfers.create(
-                {
-                  amount: Math.round(Number(amount) * 100),
-                  currency: "usd",
-                  destination: updatedSession.to_id.accountId,
-                  transfer_group: updatedSession._id.toString(),
-                  metadata: { orderId: updatedSession._id.toString(), flow: "order_payout" },
-                },
-                { idempotencyKey: payoutIdempotencyKey(updatedSession._id) },
-              );
-              if (transfer.id) {
-                markPayoutPaid(updatedSession, transfer.id);
-                const transferMetadata = {
-                  reason: completeCopy.transactionReason,
-                  orderId: updatedSession._id,
-                  service_type: serviceType,
-                  price: updatedSession.price,
-                  privacyAmount,
-                  amount,
-                };
-                if (updatedSession.dumbster?._id) {
-                  transferMetadata.dumbsterId = updatedSession.dumbster._id;
-                }
-                if (updatedSession.dustbin?._id) {
-                  transferMetadata.dustbinId = updatedSession.dustbin._id;
-                }
-                if (updatedSession.junkRemoval?._id) {
-                  transferMetadata.junkRemovalId =
-                    updatedSession.junkRemoval._id;
-                }
-                if (updatedSession.treeRemoval?._id) {
-                  transferMetadata.treeRemovalId =
-                    updatedSession.treeRemoval._id;
-                }
-
-                await TransactionModel.create({
-                  user: updatedSession.to_id._id,
-                  order: updatedSession._id,
-                  amount,
-                  stripePaymentIntentId: updatedSession.paymentId,
-                  type: "credit",
-                  metadata: transferMetadata,
-                });
-              }
-            }
+        if (updatedSession.transfer !== true) {
+          const transferMetadata = {
+            reason: completeCopy.transactionReason,
+            service_type: serviceType,
+          };
+          if (updatedSession.dumbster?._id) transferMetadata.dumbsterId = updatedSession.dumbster._id;
+          if (updatedSession.dustbin?._id) transferMetadata.dustbinId = updatedSession.dustbin._id;
+          if (updatedSession.junkRemoval?._id) transferMetadata.junkRemovalId = updatedSession.junkRemoval._id;
+          if (updatedSession.treeRemoval?._id) transferMetadata.treeRemovalId = updatedSession.treeRemoval._id;
+          const payoutResult = await sendProviderPayout(updatedSession, { transactionMetadata: transferMetadata });
+          if (payoutResult.status === "failed") {
+            updatedSession.transfer = false;
+            payoutFailureReason = payoutResult.message;
+            logger.error("Provider payout failed on order completion", payoutResult.message);
+          }
+          if (payoutResult.status === "paid" && updatedSession.paymentId) {
             if (!updatedSession.metadata) updatedSession.metadata = {};
             updatedSession.metadata.paymentHoldStatus = "captured";
-          } catch (error) {
-            updatedSession.transfer = false;
-            logger.error("Settlement failed on order completion", error);
-            payoutFailureReason = error?.message || "Stripe transfer failed";
+            updatedSession.markModified?.("metadata");
           }
         }
         updatedSession.status = status;
@@ -5323,7 +5290,7 @@ export const initSocket = (server) => {
 
         callback({
           success: true,
-          order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
           title: completeCopy.operator.title,
           message: completeCopy.operator.description,
           overageSettlement,
@@ -5383,7 +5350,7 @@ export const initSocket = (server) => {
 
         io.to(`user_${senderId}`).emit("update-order-renter", {
           success: true,
-          order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
           title: completeCopy.operator.title,
           message: completeCopy.operator.description,
         });
@@ -5391,7 +5358,7 @@ export const initSocket = (server) => {
           "update-order-rentee",
           {
             success: true,
-            order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+            order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
             title: completeCopy.customer.title,
             message: completeCopy.customer.description,
           },
@@ -5544,7 +5511,7 @@ export const initSocket = (server) => {
           for (const userId of order.userIds) {
             io.to(`user_${userId.toString()}`).emit("cancel-order-renter", {
               success: true,
-              order: formatOrderPayload(cancelled, PRICING_ROLES.OWNER),
+              order: forProviderSocket(formatOrderPayload(cancelled, PRICING_ROLES.OWNER)),
               title: cancelCopy.operator.title,
               message: cancelCopy.operator.description,
             });
@@ -5591,7 +5558,7 @@ export const initSocket = (server) => {
 
         io.to(`user_${senderId}`).emit("cancel-order-rentee", {
           success: true,
-          order: formatOrderPayload(cancelled, PRICING_ROLES.CUSTOMER),
+          order: forCustomerSocket(formatOrderPayload(cancelled, PRICING_ROLES.CUSTOMER)),
           title: cancelCopy.customer.title,
           message: cancelCopy.customer.description,
         });
@@ -5603,7 +5570,7 @@ export const initSocket = (server) => {
         if (typeof callback === "function") {
           callback({
             success: true,
-            order: formatOrderPayload(cancelled, PRICING_ROLES.CUSTOMER),
+            order: forCustomerSocket(formatOrderPayload(cancelled, PRICING_ROLES.CUSTOMER)),
             title: cancelCopy.customer.title,
             message: cancelCopy.customer.description,
           });
@@ -5763,7 +5730,7 @@ export const initSocket = (server) => {
 
         io.to(`user_${order.user._id.toString()}`).emit("update-order-rentee", {
           success: true,
-          order: formatOrderPayload(order, PRICING_ROLES.CUSTOMER),
+          order: forCustomerSocket(formatOrderPayload(order, PRICING_ROLES.CUSTOMER)),
           title: pickupCopy.customer.title,
           message: pickupCopy.customer.description,
         });
@@ -5771,7 +5738,7 @@ export const initSocket = (server) => {
           "update-order-renter",
           {
             success: true,
-            order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+            order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
             title: pickupCopy.operator.title,
             message: pickupCopy.operator.description,
           },
@@ -6349,7 +6316,8 @@ export const initSocket = (server) => {
           );
           message.set("deliveryStatus.delivered", true);
         }
-        const populatedMessage = await message.populate("senderId");
+        // Other participants only need who sent it, not the sender's whole User record.
+        const populatedMessage = await message.populate({ path: "senderId", select: CHAT_SENDER_FIELDS });
 
         // 6. Notify & Emit to Participants
         conversation.participants.forEach(async (participantDoc) => {

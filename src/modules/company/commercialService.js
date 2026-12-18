@@ -576,6 +576,21 @@ export async function adminMarkBillingPaid(billingId, adminId, { paidAmount, not
   };
   await record.save();
 
+  // Invoice paid in full: now pay the provider for the order (company invoice
+  // orders get no payout at completion). A failure alerts the admin and stays
+  // in Payments -> On hold for "Pay provider now".
+  if (record.status === "paid" && record.order) {
+    try {
+      const { retryProviderPayout } = await import("../../utils/providerPayout.js");
+      const payout = await retryProviderPayout(record.order, adminId);
+      record.metadata = { ...(record.metadata || {}), providerPayout: { success: payout.success, message: payout.message, at: new Date() } };
+      record.markModified?.("metadata");
+      await record.save();
+    } catch (err) {
+      logger.error("invoice paid: provider payout failed", { billingId: String(record._id), error: err?.message });
+    }
+  }
+
   const owner = await User.findById(record.user).select("email fcmtoken name").lean();
   notifyCommercialParties({
     actorId: adminId,

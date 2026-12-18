@@ -41,14 +41,121 @@ import {
 } from "../../utils/orderPricing.js";
 import { sendEmail } from "../../utils/emailHelper.js";
 import mongoose from "mongoose";
+import {
+  DRIVER_CUSTOMER_FIELDS,
+  DRIVER_PROVIDER_FIELDS,
+  driverSafeOrder,
+  forCustomerSocket,
+  forProviderSocket,
+} from "../../utils/publicUserFields.js";
 import jwt from "jsonwebtoken";
 import {
-  markPayoutPaid,
-  payoutIdempotencyKey,
   recordPayoutFailure,
+  sendProviderPayout,
 } from "../../utils/providerPayout.js";
 
 const PICKUP_NEEDS_DELIVERY = new Set(["Dumbster", "Porta Potty"]);
+
+// Who-sees-what of a User record lives in utils/publicUserFields.js.
+// The driver's own record as returned by the public driver-link endpoint.
+const DRIVER_SELF_FIELDS = "name phone email avatar status operator";
+
+// A new portal session is logged when the driver opens a link from a new
+// device/network, or after 30 min without opening one. Re-opens inside that
+// window (the mobile app re-exchanges the token on every refresh) only move
+// lastSeenAt, so the history shows real sessions, not every refresh.
+const DRIVER_SESSION_GAP_MS = 30 * 60 * 1000;
+
+/** "Chrome on Android" style label from a User-Agent string. */
+/** Order service_type as shown to people (DB stores the old spelling "dumbster"). */
+function serviceLabel(type) {
+  const t = String(type || "").trim();
+  if (!t || /^dumbster$/i.test(t) || /^dumpster$/i.test(t)) return "Dumpster";
+  return t;
+}
+
+function describeUserAgent(ua) {
+  const s = String(ua || "");
+  if (!s) return null;
+  let os = "";
+  if (/iPhone/i.test(s)) os = "iPhone";
+  else if (/iPad/i.test(s)) os = "iPad";
+  else if (/Android/i.test(s)) os = "Android";
+  else if (/Windows/i.test(s)) os = "Windows";
+  else if (/Mac OS X|Macintosh/i.test(s)) os = "Mac";
+  else if (/Linux/i.test(s)) os = "Linux";
+  let app = "Browser";
+  if (/okhttp|Expo|CFNetwork|Dalvik/i.test(s)) app = "BINS app";
+  else if (/Edg\//i.test(s)) app = "Edge";
+  else if (/OPR\/|Opera/i.test(s)) app = "Opera";
+  else if (/SamsungBrowser/i.test(s)) app = "Samsung Internet";
+  else if (/CriOS|Chrome\//i.test(s)) app = "Chrome";
+  else if (/FxiOS|Firefox\//i.test(s)) app = "Firefox";
+  else if (/Safari\//i.test(s)) app = "Safari";
+  if (!os) return app === "Browser" ? "Unknown device" : app;
+  return `${app} on ${os}`;
+}
+
+/** Show only the network part of an IP (203.0.113.x) — enough to spot a new place. */
+function maskIp(ip) {
+  const s = String(ip || "").replace(/^::ffff:/, "");
+  if (!s) return "";
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) return s.split(".").slice(0, 3).join(".") + ".x";
+  if (s.includes(":")) return s.split(":").slice(0, 3).join(":") + ":…";
+  return s;
+}
+const DRIVER_LOGIN_HISTORY_MAX = 30;
+
+async function recordDriverPortalLogin(subUserId, { ip = "", userAgent = "", assignOrder = null, orderId = null } = {}) {
+  const now = new Date();
+  const ipStr = String(ip || "").slice(0, 64);
+  const uaStr = String(userAgent || "").slice(0, 400);
+  const current = await SubUserDetail.findById(subUserId)
+    .select({ loginHistory: { $slice: 1 } })
+    .lean();
+  const last = current?.loginHistory?.[0];
+  const sameSession =
+    last &&
+    last.ip === ipStr &&
+    last.userAgent === uaStr &&
+    now - new Date(last.lastSeenAt || last.at) < DRIVER_SESSION_GAP_MS;
+
+  if (sameSession) {
+    await SubUserDetail.updateOne(
+      { _id: subUserId },
+      {
+        $set: {
+          isLoggedIn: true,
+          lastActiveAt: now,
+          "loginHistory.0.lastSeenAt": now,
+        },
+      },
+    );
+    return;
+  }
+  await SubUserDetail.updateOne(
+    { _id: subUserId },
+    {
+      $set: { isLoggedIn: true, lastLoginAt: now, lastActiveAt: now },
+      $inc: { loginCount: 1 },
+      $push: {
+        loginHistory: {
+          $each: [{ at: now, lastSeenAt: now, ip: ipStr, userAgent: uaStr, assignOrder, orderId }],
+          $position: 0,
+          $slice: DRIVER_LOGIN_HISTORY_MAX,
+        },
+      },
+    },
+  );
+}
+const DRIVER_ORDER_POPULATE = {
+  path: "orderId",
+  populate: [
+    { path: "user", select: DRIVER_CUSTOMER_FIELDS },
+    { path: "dumbster" },
+    { path: "dustbin" },
+  ],
+};
 
 /**
  * A driver step is allowed only for the order's provider or a driver with a
@@ -204,7 +311,7 @@ class AssignOrderService {
       throw error;
     }
   }
-  async getAssignOrder(_id) {
+  async getAssignOrder(_id, client = {}) {
     try {
       if (!_id || _id === "undefined" || _id === "null") {
         throw new BadRequestError("Assignment token is required");
@@ -218,19 +325,16 @@ class AssignOrderService {
         assignOrder = await AssignOrder.findOne({
           _id,
         }).populate([
-          "subUserDetail",
-          {
-            path: "orderId",
-            populate: {
-              path: ["user", "dumbster", "dustbin"],
-            },
-          },
-          "assignBy",
+          { path: "subUserDetail", select: DRIVER_SELF_FIELDS },
+          DRIVER_ORDER_POPULATE,
+          { path: "assignBy", select: DRIVER_PROVIDER_FIELDS },
         ]);
 
         // 2. If not an AssignOrder, check if _id is a driver (SubUserDetail)
         if (!assignOrder) {
-          driver = await SubUserDetail.findById(_id).populate("operator");
+          driver = await SubUserDetail.findById(_id)
+            .select(DRIVER_SELF_FIELDS)
+            .populate("operator", DRIVER_PROVIDER_FIELDS);
           if (driver) {
             // Find recent assignment for this driver
             assignOrder = await AssignOrder.findOne({
@@ -238,14 +342,9 @@ class AssignOrderService {
               status: { $nin: ["cancelled"] },
             })
               .populate([
-                "subUserDetail",
-                {
-                  path: "orderId",
-                  populate: {
-                    path: ["user", "dumbster", "dustbin"],
-                  },
-                },
-                "assignBy",
+                { path: "subUserDetail", select: DRIVER_SELF_FIELDS },
+                DRIVER_ORDER_POPULATE,
+                { path: "assignBy", select: DRIVER_PROVIDER_FIELDS },
               ])
               .sort({ createdAt: -1 });
 
@@ -254,14 +353,9 @@ class AssignOrderService {
                 subUserDetail: driver._id,
               })
                 .populate([
-                  "subUserDetail",
-                  {
-                    path: "orderId",
-                    populate: {
-                      path: ["user", "dumbster", "dustbin"],
-                    },
-                  },
-                  "assignBy",
+                  { path: "subUserDetail", select: DRIVER_SELF_FIELDS },
+                  DRIVER_ORDER_POPULATE,
+                  { path: "assignBy", select: DRIVER_PROVIDER_FIELDS },
                 ])
                 .sort({ createdAt: -1 });
             }
@@ -278,7 +372,9 @@ class AssignOrderService {
               decoded.subUserId ||
               decoded._id;
             if (rawSubUserId && mongoose.Types.ObjectId.isValid(rawSubUserId)) {
-              driver = await SubUserDetail.findById(rawSubUserId).populate("operator");
+              driver = await SubUserDetail.findById(rawSubUserId)
+                .select(DRIVER_SELF_FIELDS)
+                .populate("operator", DRIVER_PROVIDER_FIELDS);
             }
           }
         } catch {
@@ -306,13 +402,11 @@ class AssignOrderService {
           await assignOrder.save();
         }
         if (subUserId) {
-          await SubUserDetail.findByIdAndUpdate(subUserId, {
-            $set: {
-              isLoggedIn: true,
-              lastLoginAt: new Date(),
-              lastActiveAt: new Date(),
-            },
-            $inc: { loginCount: 1 },
+          await recordDriverPortalLogin(subUserId, {
+            ip: client.ip,
+            userAgent: client.userAgent,
+            assignOrder: assignOrder?._id || null,
+            orderId: assignOrder?.orderId?._id || assignOrder?.orderId || null,
           });
         }
       } catch (trackErr) {
@@ -445,12 +539,12 @@ class AssignOrderService {
     const socket = connectedUsers.get(updatedSession.user._id.toString());
     io.to(socket).emit("onway-order-rentee", {
       success: true,
-      order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+      order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
       title: onwayCopy.customer.title,
       message: onwayCopy.customer.description,
     });
 
-    return formatOrderPayload(updatedSession, PRICING_ROLES.OWNER);
+    return driverSafeOrder(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER));
   }
   async getAssignySubUser(assignBy) {
     try {
@@ -505,87 +599,26 @@ class AssignOrderService {
 
     await this.releaseServiceBooking(updatedSession);
 
-    // Owner payout: add-ons (driveway/insurance) go 100% to admin, and the
-    // 15% platform commission applies to the remaining base only.
-    const { amount, privacyAmount } = computeSplit(updatedSession.price, {
-      driveaway: updatedSession.driveaway,
-      cancelation: updatedSession.cancelation,
-    });
-
+    // Provider payout: same rules as the socket completion and admin retry
+    // (utils/providerPayout.js). Wallet orders were already paid into the
+    // provider's wallet at accept, so they get no transfer here.
     let payoutFailureReason = null;
-    try {
-      const alreadySettled = updatedSession.transfer === true;
-
-      if (!alreadySettled && updatedSession.to_id.accountId) {
-        // Ensure the customer's funds are captured onto the platform before
-        // paying the owner out. Capture is idempotent (returns alreadyCaptured
-        // if it was already captured at accept-time).
-        let captured = true;
-        if (
-          updatedSession.payment_type !== "wallet" &&
-          updatedSession.paymentId
-        ) {
-          const captureResult = await captureHold(updatedSession.paymentId);
-          captured =
-            captureResult.success === true ||
-            captureResult.alreadyCaptured === true;
-          if (!captured) {
-            logger.error(
-              "Capture failed on assign-order completion",
-              captureResult.message,
-            );
-            payoutFailureReason = `Customer payment could not be captured: ${captureResult.message || "unknown"}`;
-          }
-        }
-
-        if (captured) {
-          const transfer = await stripe.transfers.create(
-            {
-              amount: Math.round(Number(amount) * 100),
-              currency: "usd",
-              destination: updatedSession.to_id.accountId,
-              transfer_group: updatedSession._id.toString(),
-              metadata: { orderId: updatedSession._id.toString(), flow: "order_payout" },
-            },
-            { idempotencyKey: payoutIdempotencyKey(updatedSession._id) },
-          );
-          if (transfer.id) {
-            markPayoutPaid(updatedSession, transfer.id);
-            await TransactionModel.create({
-              user: updatedSession.to_id._id,
-              order: updatedSession._id,
-              amount: amount,
-              stripePaymentIntentId: null,
-              type: "credit",
-              metadata: {
-                reason: "Payment for order",
-                orderId: updatedSession._id,
-                service_type: normalizeServiceType(updatedSession.service_type),
-                dumbsterId: updatedSession.dumbster?._id,
-                dustbinId: updatedSession.dustbin?._id,
-                junkRemovalId: updatedSession.junkRemoval?._id,
-                treeRemovalId: updatedSession.treeRemoval?._id,
-                price: updatedSession.price,
-                privacyAmount: privacyAmount,
-                amount: amount,
-              },
-            });
-          } else {
-            updatedSession.transfer = false;
-          }
-        } else {
-          updatedSession.transfer = false;
-        }
-      } else if (!alreadySettled) {
+    if (updatedSession.transfer !== true) {
+      const payoutResult = await sendProviderPayout(updatedSession, {
+        transactionMetadata: {
+          reason: "Payment for order",
+          service_type: normalizeServiceType(updatedSession.service_type),
+          dumbsterId: updatedSession.dumbster?._id,
+          dustbinId: updatedSession.dustbin?._id,
+          junkRemovalId: updatedSession.junkRemoval?._id,
+          treeRemovalId: updatedSession.treeRemoval?._id,
+        },
+      });
+      if (payoutResult.status === "failed") {
         updatedSession.transfer = false;
-        if (updatedSession.payment_type !== "wallet" && updatedSession.paymentId) {
-          payoutFailureReason = "The provider has no Stripe account connected.";
-        }
+        payoutFailureReason = payoutResult.message;
+        logger.error("Provider payout failed on assign-order completion", payoutResult.message);
       }
-    } catch (error) {
-      logger.error("Stripe transfer failed:", error);
-      updatedSession.transfer = false;
-      payoutFailureReason = error?.message || "Stripe transfer failed";
     }
     const status = "completed";
     updatedSession.status = status;
@@ -657,7 +690,7 @@ class AssignOrderService {
     if (renterSocketId) {
       io.to(renterSocketId).emit("update-order-renter", {
         success: true,
-        order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+        order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
         title: "Order Update",
         message: `You have updated your order status to ${status}.`,
       });
@@ -669,7 +702,7 @@ class AssignOrderService {
     if (renteeSocketId) {
       io.to(renteeSocketId).emit("update-order-rentee", {
         success: true,
-        order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+        order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
         title: "Order Update",
         message:
           `Your Order has been ${status} by ` + updatedSession?.to_id?.name,
@@ -711,7 +744,7 @@ class AssignOrderService {
       },
     );
     return {
-      ...formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+      ...driverSafeOrder(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
       overageSettlement,
     };
   }
@@ -967,7 +1000,7 @@ class AssignOrderService {
       if (renterSocket) {
         io.to(renterSocket).emit("dropoff-order-renter", {
           success: true,
-          order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
           title: "Order Update",
           message: `You have dropped off your order to its location.`,
         });
@@ -979,7 +1012,7 @@ class AssignOrderService {
       if (customerSocket) {
         io.to(customerSocket).emit("dropoff-order-rentee", {
           success: true,
-          order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+          order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
           title: "Order Update",
           message: `Bins has arrived, your dumpster has been dropped off`,
         });
@@ -1131,7 +1164,7 @@ class AssignOrderService {
 
     io.to(`user_${ownerId.toString()}`).emit("proofofworkdone-order-renter", {
       success: true,
-      order: formatOrderPayload(updatedSession, PRICING_ROLES.OWNER),
+      order: forProviderSocket(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER)),
       title: submitCopy.operator.title,
       message: submitCopy.operator.description,
     });
@@ -1139,7 +1172,7 @@ class AssignOrderService {
       "proofofworkdone-order-rentee",
       {
         success: true,
-        order: formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER),
+        order: forCustomerSocket(formatOrderPayload(updatedSession, PRICING_ROLES.CUSTOMER)),
         title: submitCopy.customer.title,
         message: submitCopy.customer.description,
       },
@@ -1149,7 +1182,7 @@ class AssignOrderService {
       logger.error("Proof submit notification failed", err),
     );
 
-    return formatOrderPayload(updatedSession, PRICING_ROLES.OWNER);
+    return driverSafeOrder(formatOrderPayload(updatedSession, PRICING_ROLES.OWNER));
   }
 
   async getAssignOrderList(userId, page, limit) {
@@ -1161,13 +1194,10 @@ class AssignOrderService {
         subUserDetail: userId,
       })
         .populate([
-          {
-            path: "orderId",
-            populate: {
-              path: ["user", "dumbster", "dustbin"],
-            },
-          },
-          "assignBy",
+          DRIVER_ORDER_POPULATE,
+          // Drivers only need who hired them; never send the provider's full account
+          // (EIN, Stripe ids, balance, login security...).
+          { path: "assignBy", select: "name comp_name phone email profilePicture" },
         ])
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -1357,8 +1387,13 @@ class AssignOrderService {
           ? `https://api.binsapp.ai/assign-driver?token=${latestAssign.latestId}`
           : d.lastInviteLink || `https://api.binsapp.ai/assign-driver`;
 
+        // eslint-disable-next-line no-unused-vars
+        const { fcmtoken: _fcm, loginHistory: _hist, ...driverFields } = d;
         return {
-          ...d,
+          ...driverFields,
+          hasApp: Boolean(d.fcmtoken),
+          lastActiveAt: d.lastActiveAt || null,
+          lastDevice: describeUserAgent(d.loginHistory?.[0]?.userAgent),
           activeJobsCount: jobCountMap.get(idStr) || 0,
           completedJobsCount: completedCount,
           totalJobsCount: totalCount,
@@ -1422,26 +1457,47 @@ class AssignOrderService {
 
   async getOperatorDriverDetails(operatorId, driverId) {
     try {
+      const operatorObjectId = new mongoose.Types.ObjectId(operatorId);
+      // Only this provider's drivers: added by them, or ever assigned a job by them.
+      const assignedIds = await this.getDriverIdsForOperator(operatorId);
+      const ownedFilter = {
+        $or: [{ operator: operatorObjectId }, { _id: { $in: assignedIds } }],
+      };
       let driver = null;
       if (mongoose.Types.ObjectId.isValid(driverId)) {
-        driver = await SubUserDetail.findById(driverId).lean();
+        driver = await SubUserDetail.findOne({ _id: driverId, ...ownedFilter }).lean();
       }
       if (!driver) {
         driver = await SubUserDetail.findOne({
-          $or: [{ phone: String(driverId) }, { name: String(driverId) }],
+          $and: [
+            ownedFilter,
+            { $or: [{ phone: String(driverId) }, { name: String(driverId) }] },
+          ],
         }).lean();
       }
       if (!driver) {
         throw new NotFoundError("Driver not found");
       }
+      return await this.buildDriverDetails(driver, operatorObjectId);
+    } catch (error) {
+      logger.error("getOperatorDriverDetails error:", error);
+      throw error;
+    }
+  }
 
+  /**
+   * Full driver profile: identity, portal sign-ins, invites, GPS, jobs and
+   * recent activity. operatorObjectId limits the jobs to one provider (the
+   * provider view); null means every provider (admin view).
+   */
+  async buildDriverDetails(driver, operatorObjectId = null) {
+    try {
       const driverObjectId = driver._id;
-      const operatorObjectId = new mongoose.Types.ObjectId(operatorId);
 
       // Find all AssignOrder records for this driver by this operator
       const assignOrders = await AssignOrder.find({
         subUserDetail: driverObjectId,
-        assignBy: operatorObjectId,
+        ...(operatorObjectId ? { assignBy: operatorObjectId } : {}),
       })
         .populate({
           path: "orderId",
@@ -1455,7 +1511,7 @@ class AssignOrderService {
 
       // Find direct orders where driver is assigned in deliveryWorkflow or pickupWorkflow
       const directOrders = await Order.find({
-        to_id: operatorObjectId,
+        ...(operatorObjectId ? { to_id: operatorObjectId } : {}),
         $or: [
           { "deliveryWorkflow.assignedDriver": driverObjectId },
           { "pickupWorkflow.assignedDriver": driverObjectId },
@@ -1515,7 +1571,7 @@ class AssignOrderService {
           orderNumber:
             ord.orderNumber ||
             `#ORD-${ordIdStr.slice(-6).toUpperCase()}`,
-          serviceType: ord.service_type || "Dumpster",
+          serviceType: serviceLabel(ord.service_type),
           category: ord.category || ord.commercialSize || "Standard Equipment",
           customer: {
             name:
@@ -1573,7 +1629,7 @@ class AssignOrderService {
           orderNumber:
             ord.orderNumber ||
             `#ORD-${ordIdStr.slice(-6).toUpperCase()}`,
-          serviceType: ord.service_type || "Dumpster",
+          serviceType: serviceLabel(ord.service_type),
           category: ord.category || ord.commercialSize || "Standard Equipment",
           customer: {
             name:
@@ -1624,18 +1680,78 @@ class AssignOrderService {
           ? `${((deliveredCount / totalOrders) * 100).toFixed(1)}%`
           : "100.0%";
 
+      // Recent activity: every timeline event of this driver's assignments.
+      const activity = [];
+      for (const ao of assignOrders) {
+        const ord = ao.orderId;
+        const orderNumber =
+          ord?.orderNumber ||
+          (ord?._id ? `#ORD-${String(ord._id).slice(-6).toUpperCase()}` : "");
+        for (const ev of ao.timeline || []) {
+          activity.push({
+            event: ev.event,
+            notes: ev.notes || "",
+            at: ev.timestamp,
+            orderId: ord?._id || null,
+            orderNumber,
+            assignmentType: ao.assignmentType || "delivery",
+            photos: Array.isArray(ev.photos) ? ev.photos.length : 0,
+          });
+        }
+      }
+      activity.sort((a, b) => new Date(b.at) - new Date(a.at));
+
+      const orderNumberById = new Map(
+        allOrders.map((o) => [String(o.id), o.orderNumber]),
+      );
+      const loginHistory = (driver.loginHistory || []).map((h) => ({
+        at: h.at,
+        lastSeenAt: h.lastSeenAt || h.at,
+        device: describeUserAgent(h.userAgent),
+        ip: maskIp(h.ip),
+        orderId: h.orderId || null,
+        orderNumber: h.orderId ? orderNumberById.get(String(h.orderId)) || "" : "",
+      }));
+
+      const coords = driver.location?.coordinates || [];
+      const hasGps = coords.length === 2 && (coords[0] !== 0 || coords[1] !== 0);
+      const latestAssign = assignOrders[0] || null;
+
       return {
         driver: {
           id: driver._id,
           name: driver.name || "Field Driver",
           phone: driver.phone || "",
           email: driver.email || "",
+          avatar: driver.avatar || "",
+          notes: driver.notes || "",
           status: driver.status || "active",
           rating: "5.0 ★",
           completionRate,
           vehicle: driver.vehicle || "Hauling Truck",
           createdAt: driver.createdAt,
+          updatedAt: driver.updatedAt,
+          hasApp: Boolean(driver.fcmtoken),
         },
+        access: {
+          isLoggedIn: Boolean(driver.isLoggedIn),
+          lastLoginAt: driver.lastLoginAt || null,
+          lastActiveAt: driver.lastActiveAt || null,
+          loginCount: driver.loginCount || 0,
+          lastDevice: loginHistory[0]?.device || null,
+          lastInviteSentAt: driver.lastInviteSentAt || latestAssign?.requestSentAt || null,
+          inviteSentCount: driver.inviteSentCount || 0,
+          linkOpened: Boolean(latestAssign?.linkOpened),
+          linkOpenedAt: latestAssign?.linkOpenedAt || null,
+          latestAssignLink: latestAssign
+            ? `https://api.binsapp.ai/assign-driver?token=${latestAssign._id}`
+            : driver.lastInviteLink || "",
+        },
+        location: hasGps
+          ? { lat: coords[1], lng: coords[0], updatedAt: driver.lastActiveAt || driver.updatedAt }
+          : null,
+        loginHistory,
+        activity: activity.slice(0, 40),
         kpis: {
           total: totalOrders,
           delivered: deliveredCount,
@@ -1648,7 +1764,7 @@ class AssignOrderService {
         orders: allOrders,
       };
     } catch (error) {
-      logger.error("getOperatorDriverDetails error:", error);
+      logger.error("buildDriverDetails error:", error);
       throw error;
     }
   }
@@ -1658,6 +1774,176 @@ class AssignOrderService {
       .select("subUserDetail")
       .lean();
     return assignments.map((a) => a.subUserDetail);
+  }
+
+  /**
+   * Admin: every provider's drivers, with their provider, portal access and
+   * job counts. search matches name / phone / email.
+   */
+  async adminListDrivers({ search = "", page = 1, limit = 20, status = "all", access = "all" } = {}) {
+    try {
+      const pageNum = Math.max(1, Number(page) || 1);
+      const limitNum = Math.min(100, Math.max(1, Number(limit) || 20));
+      const filter = {};
+      if (status === "active" || status === "inactive") filter.status = status;
+      if (access === "logged_in") filter.isLoggedIn = true;
+      if (access === "never") filter.$or = [{ isLoggedIn: false }, { isLoggedIn: { $exists: false } }];
+      const q = String(search || "").trim();
+      if (q) {
+        const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        filter.$and = [{ $or: [{ name: rx }, { phone: rx }, { email: rx }] }];
+      }
+
+      const [rows, total, summaryAgg] = await Promise.all([
+        SubUserDetail.find(filter)
+          .select({ fcmtoken: 0, lastInviteLink: 0, loginHistory: { $slice: 1 } })
+          .populate("operator", "name comp_name phone email profilePicture")
+          .sort({ lastActiveAt: -1, createdAt: -1 })
+          .skip((pageNum - 1) * limitNum)
+          .limit(limitNum)
+          .lean(),
+        SubUserDetail.countDocuments(filter),
+        SubUserDetail.aggregate([
+          {
+            $group: {
+              _id: null,
+              total: { $sum: 1 },
+              active: { $sum: { $cond: [{ $ne: ["$status", "inactive"] }, 1, 0] } },
+              loggedIn: { $sum: { $cond: [{ $eq: ["$isLoggedIn", true] }, 1, 0] } },
+            },
+          },
+        ]),
+      ]);
+
+      const ids = rows.map((r) => r._id);
+      const jobAgg = await AssignOrder.aggregate([
+        { $match: { subUserDetail: { $in: ids } } },
+        { $sort: { createdAt: -1 } },
+        {
+          $group: {
+            _id: "$subUserDetail",
+            total: { $sum: 1 },
+            active: {
+              $sum: {
+                $cond: [{ $in: ["$status", ["assigned", "dispatched", "en_route", "arrived"]] }, 1, 0],
+              },
+            },
+            completed: {
+              $sum: { $cond: [{ $in: ["$status", ["delivered", "completed"]] }, 1, 0] },
+            },
+            lastAssignBy: { $first: "$assignBy" },
+            lastJobAt: { $first: "$createdAt" },
+          },
+        },
+      ]);
+      const jobMap = new Map(jobAgg.map((j) => [String(j._id), j]));
+
+      // Older drivers have no `operator`: use the provider of their latest job.
+      const missingOps = [
+        ...new Set(
+          rows
+            .filter((r) => !r.operator)
+            .map((r) => jobMap.get(String(r._id))?.lastAssignBy)
+            .filter(Boolean)
+            .map(String),
+        ),
+      ];
+      const fallbackOps = missingOps.length
+        ? await User.find({ _id: { $in: missingOps } })
+            .select("name comp_name phone email profilePicture")
+            .lean()
+        : [];
+      const opMap = new Map(fallbackOps.map((u) => [String(u._id), u]));
+
+      const drivers = rows.map((r) => {
+        const jobs = jobMap.get(String(r._id)) || {};
+        // eslint-disable-next-line no-unused-vars
+        const { loginHistory, ...rest } = r;
+        return {
+          ...rest,
+          provider: r.operator || opMap.get(String(jobs.lastAssignBy)) || null,
+          lastDevice: describeUserAgent(loginHistory?.[0]?.userAgent),
+          jobs: {
+            total: jobs.total || 0,
+            active: jobs.active || 0,
+            completed: jobs.completed || 0,
+            lastJobAt: jobs.lastJobAt || null,
+          },
+        };
+      });
+
+      const summary = summaryAgg[0] || { total: 0, active: 0, loggedIn: 0 };
+      return {
+        drivers,
+        summary: { total: summary.total, active: summary.active, loggedIn: summary.loggedIn },
+        pagination: {
+          page: pageNum,
+          limit: limitNum,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limitNum)),
+        },
+      };
+    } catch (error) {
+      logger.error("adminListDrivers error:", error);
+      throw error;
+    }
+  }
+
+  /** Admin: one driver's full profile across every provider. */
+  async adminGetDriverDetails(driverId) {
+    try {
+      if (!mongoose.Types.ObjectId.isValid(driverId)) {
+        throw new BadRequestError("Invalid driver id");
+      }
+      const driver = await SubUserDetail.findById(driverId).lean();
+      if (!driver) throw new NotFoundError("Driver not found");
+
+      const details = await this.buildDriverDetails(driver, null);
+
+      // Providers this driver has worked for (owner first, then by job count).
+      const byProvider = await AssignOrder.aggregate([
+        { $match: { subUserDetail: driver._id } },
+        { $group: { _id: "$assignBy", jobs: { $sum: 1 }, lastJobAt: { $max: "$createdAt" } } },
+        { $sort: { jobs: -1 } },
+      ]);
+      const providerIds = [
+        ...new Set([
+          ...(driver.operator ? [String(driver.operator)] : []),
+          ...byProvider.map((p) => String(p._id)),
+        ]),
+      ];
+      const users = await User.find({ _id: { $in: providerIds } })
+        .select("name comp_name phone email profilePicture")
+        .lean();
+      const userMap = new Map(users.map((u) => [String(u._id), u]));
+      const jobsMap = new Map(byProvider.map((p) => [String(p._id), p]));
+      const providers = providerIds
+        .map((id) => {
+          const u = userMap.get(id);
+          if (!u) return null;
+          return {
+            ...u,
+            isOwner: String(driver.operator || "") === id,
+            jobs: jobsMap.get(id)?.jobs || 0,
+            lastJobAt: jobsMap.get(id)?.lastJobAt || null,
+          };
+        })
+        .filter(Boolean);
+
+      return {
+        ...details,
+        providers,
+        // Admins see the full IP of each sign-in.
+        loginHistory: (driver.loginHistory || []).map((h, i) => ({
+          ...details.loginHistory[i],
+          ip: String(h.ip || "").replace(/^::ffff:/, ""),
+          userAgent: h.userAgent || "",
+        })),
+      };
+    } catch (error) {
+      logger.error("adminGetDriverDetails error:", error);
+      throw error;
+    }
   }
 
   /**
@@ -1966,12 +2252,12 @@ class AssignOrderService {
             driverName,
             driverPhone,
           },
-          order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
         });
       }
 
       return {
-        order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+        order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
         assignLink,
       };
     } catch (error) {
@@ -2024,7 +2310,7 @@ class AssignOrderService {
         message: `Order dispatched for ${workflowType} to ${wf.assignedDriverName}.`,
       });
 
-      const driverPayload = formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      const driverPayload = driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
 
       // If assigned to SubUserDetail driver, send notification and socket event
       if (wf.assignedDriver) {
@@ -2077,11 +2363,11 @@ class AssignOrderService {
           success: true,
           orderId: order._id,
           workflowType,
-          order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
         });
       }
 
-      return formatOrderPayload(order, PRICING_ROLES.OWNER);
+      return forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER));
     } catch (error) {
       logger.error("dispatchJob error:", error);
       throw error;
@@ -2163,7 +2449,7 @@ class AssignOrderService {
       await assertDriverOrderAccess(driverId, orderId, { step: "view" });
       const order = await Order.findById(orderId)
         .populate([
-          "user",
+          { path: "user", select: DRIVER_CUSTOMER_FIELDS },
           "dumbster",
           "dustbin",
           "portaPotty",
@@ -2174,7 +2460,7 @@ class AssignOrderService {
 
       if (!order) throw new NotFoundError("Job not found");
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("getDriverJobDetails error:", error);
       throw error;
@@ -2248,7 +2534,7 @@ class AssignOrderService {
         io.to(customerSocket).emit("onway-order-rentee", {
           success: true,
           orderId: order._id,
-          order: formatOrderPayload(order, PRICING_ROLES.CUSTOMER),
+          order: forCustomerSocket(formatOrderPayload(order, PRICING_ROLES.CUSTOMER)),
           title: onwayCopy.customer.title,
           message: onwayCopy.customer.description,
         });
@@ -2260,7 +2546,7 @@ class AssignOrderService {
           success: true,
           orderId: order._id,
           workflowType,
-          order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
         });
       }
 
@@ -2279,7 +2565,7 @@ class AssignOrderService {
         );
       }
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("driverEnRoute error:", error);
       throw error;
@@ -2349,11 +2635,11 @@ class AssignOrderService {
           orderId: order._id,
           workflowType,
           arrivalLocation: { coordinates },
-          order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
         });
       }
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("driverArrived error:", error);
       throw error;
@@ -2415,7 +2701,7 @@ class AssignOrderService {
         });
       }
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("uploadDeliveryProof error:", error);
       throw error;
@@ -2476,7 +2762,7 @@ class AssignOrderService {
         io.to(operatorSocket).emit("dropoff-order-renter", {
           success: true,
           orderId: order._id,
-          order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
           message: "Delivery completed successfully.",
         });
       }
@@ -2486,7 +2772,7 @@ class AssignOrderService {
         io.to(customerSocket).emit("dropoff-order-rentee", {
           success: true,
           orderId: order._id,
-          order: formatOrderPayload(order, PRICING_ROLES.CUSTOMER),
+          order: forCustomerSocket(formatOrderPayload(order, PRICING_ROLES.CUSTOMER)),
           message: "Bins has arrived, your dumpster has been dropped off.",
         });
       }
@@ -2506,7 +2792,7 @@ class AssignOrderService {
         );
       }
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("completeDelivery error:", error);
       throw error;
@@ -2553,11 +2839,11 @@ class AssignOrderService {
           success: true,
           orderId: order._id,
           issue: issueObj,
-          order: formatOrderPayload(order, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(order, PRICING_ROLES.OWNER)),
         });
       }
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("reportPickupIssue error:", error);
       throw error;
@@ -2606,7 +2892,7 @@ class AssignOrderService {
 
       await order.save();
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("uploadPickupProof error:", error);
       throw error;
@@ -2642,7 +2928,7 @@ class AssignOrderService {
           notifyAdmin: false,
         }).catch(() => {});
         return {
-          ...formatOrderPayload(order, PRICING_ROLES.DRIVER),
+          ...driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER)),
           awaitingCompletionChoice: true,
         };
       }
@@ -2700,7 +2986,7 @@ class AssignOrderService {
         message: `Dumpster swap completed. Replacement unit: ${replacementUnitNumber}`,
       });
 
-      return formatOrderPayload(order, PRICING_ROLES.DRIVER);
+      return driverSafeOrder(formatOrderPayload(order, PRICING_ROLES.DRIVER));
     } catch (error) {
       logger.error("completeSwap error:", error);
       throw error;
@@ -2749,7 +3035,7 @@ class AssignOrderService {
           deliveryWorkflow: o.deliveryWorkflow,
           pickupWorkflow: o.pickupWorkflow,
           swapWorkflow: o.swapWorkflow,
-          order: formatOrderPayload(o, PRICING_ROLES.OWNER),
+          order: forProviderSocket(formatOrderPayload(o, PRICING_ROLES.OWNER)),
         };
       });
 

@@ -34,6 +34,7 @@ import { computeOverageCharge } from "./commercialPricing.js";
 import { notifyCommercialParties } from "./commercialNotify.js";
 import { releaseHold, captureHold, stripeClient as stripe } from "./paymentHold.js";
 import { computeTax, stateFromAddress, zipFromAddress } from "./tax.js";
+import { addOwedOverage } from "./providerPayout.js";
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const toCents = (dollars) => Math.round(Number(dollars) * 100);
@@ -578,7 +579,7 @@ export async function releaseHoldsOnCancelledOrders() {
 
 /* ---------------------------------------------------------------- settle */
 
-async function chargeSavedCard({ customerId, paymentMethodId, amount, orderId }) {
+export async function chargeSavedCard({ customerId, paymentMethodId, amount, orderId, idempotencyKey, flow = "overage_extra_charge" }) {
   try {
     const pi = await stripe.paymentIntents.create(
       {
@@ -590,9 +591,9 @@ async function chargeSavedCard({ customerId, paymentMethodId, amount, orderId })
         confirm: true,
         off_session: true,
         description: "BINS APP dumpster overage (tonnage above allowance)",
-        metadata: { orderId: String(orderId), flow: "overage_extra_charge" },
+        metadata: { orderId: String(orderId), flow },
       },
-      { idempotencyKey: `overage-extra-${orderId}` },
+      { idempotencyKey: idempotencyKey || `overage-extra-${orderId}` },
     );
     if (pi.status !== "succeeded") {
       return { success: false, message: `Charge not completed (status: ${pi.status})`, paymentIntent: pi };
@@ -604,8 +605,37 @@ async function chargeSavedCard({ customerId, paymentMethodId, amount, orderId })
   }
 }
 
+/**
+ * Try the customer's other saved cards for an amount the first card declined.
+ * Off-session, one attempt per card, first success wins.
+ */
+export async function chargeOtherSavedCards({ customerId, amount, orderId, excludePaymentMethodId, keyPrefix = "overage-extra", flow = "overage_extra_charge" }) {
+  if (!customerId || !(amount > 0)) return { success: false, message: "No other saved card" };
+  let cards = [];
+  try {
+    const res = await stripe.paymentMethods.list({ customer: customerId, type: "card", limit: 10 });
+    cards = (res.data || []).filter((pm) => pm.id !== excludePaymentMethodId);
+  } catch (error) {
+    return { success: false, message: error.message || "Could not read saved cards" };
+  }
+  let last = "No other saved card";
+  for (const pm of cards) {
+    const res = await chargeSavedCard({
+      customerId,
+      paymentMethodId: pm.id,
+      amount,
+      orderId,
+      flow,
+      idempotencyKey: `${keyPrefix}-${orderId}-${pm.id}`,
+    });
+    if (res.success) return { ...res, paymentMethodId: pm.id };
+    last = res.message || last;
+  }
+  return { success: false, message: last };
+}
+
 /** Pay the collected overage to the provider (disposal is their cost). */
-async function payProvider(order, paymentIntent, amount) {
+export async function payProvider(order, paymentIntent, amount) {
   const accountId = order.to_id?.accountId;
   if (!accountId || !(amount > 0)) return null;
   try {
@@ -821,6 +851,22 @@ export async function settleOverageHold(order, completion, operatorId) {
         remaining = 0;
       } else {
         hold.failureMessage = extra.message || hold.failureMessage || "Card charge failed";
+        // Automatic second try: the customer's other saved cards (once each).
+        const other = await chargeOtherSavedCards({
+          customerId,
+          amount: remaining,
+          orderId,
+          excludePaymentMethodId: hold.paymentMethodId,
+        });
+        if (other.success) {
+          extraIntent = other.paymentIntent;
+          hold.extraChargeAmount = remaining;
+          hold.extraChargePaymentId = other.paymentIntent.id;
+          hold.extraChargePaymentMethodId = other.paymentMethodId;
+          hold.failureMessage = `The hold card declined (${extra.message || "card charge failed"}); charged another saved card instead.`;
+          collected = round2(collected + remaining);
+          remaining = 0;
+        }
       }
     }
 
@@ -862,18 +908,36 @@ export async function settleOverageHold(order, completion, operatorId) {
       const providerFromExtra = round2(
         Math.min(hold.extraChargeAmount || 0, Math.max(0, amount - providerFromHold)),
       );
+      // A share that can't be transferred now (provider's Stripe account not
+      // working, Stripe error) is kept as owed; admin "Pay provider now" pays it.
+      const owedShares = [];
       if (captureIntent && providerFromHold > 0) {
         const id = await payProvider(order, captureIntent, providerFromHold);
         if (id) transferIds.push(id);
+        else owedShares.push({ amount: providerFromHold, paymentIntentId: captureIntent.id });
       }
       if (extraIntent && providerFromExtra > 0) {
         const id = await payProvider(order, extraIntent, providerFromExtra);
         if (id) transferIds.push(id);
+        else owedShares.push({ amount: providerFromExtra, paymentIntentId: extraIntent.id });
       }
-      if (transferIds.length) {
+      if (transferIds.length || owedShares.length) {
         order.metadata = { ...(order.metadata || {}), overagePayoutTransferIds: transferIds };
+        for (const item of owedShares) addOwedOverage(order, { ...item, reason: "Extra weight transfer failed at completion" });
         order.markModified("metadata");
         await order.save();
+      }
+      if (owedShares.length) {
+        const owedTotal = round2(owedShares.reduce((sum, x) => sum + x.amount, 0));
+        notifyCommercialParties({
+          actorId: null,
+          type: "payout_failed",
+          title: "Provider payout failed",
+          description: `Order #${order.orderNumber || order._id}: the provider's extra weight share of $${owedTotal.toFixed(2)} was not sent. Open Payments, On hold, and press "Pay provider now" after the cause is fixed.`,
+          orderId: String(order._id),
+          notifyAdmin: true,
+          metadata: { action: "overage_payout_failed", amount: owedTotal },
+        }).catch(() => {});
       }
     }
 

@@ -25,7 +25,7 @@ const modalSchema = new Schema(
     body: {
       type: String,
       default:
-        "Meet haulers, dumpster owners and manufacturers in one hall. Exhibitor packages start at $1,250 — early-bird pricing ends soon.",
+        "Meet haulers, dumpster owners and manufacturers in one hall. Exclusive VIP pre-national-launch pricing for founding exhibitors and sponsors.",
       trim: true,
     },
     imageUrl: { type: String, default: "", trim: true },

@@ -1,4 +1,5 @@
 import { Schema, model } from "mongoose";
+import { trimOrderSnapshot } from "../utils/publicUserFields.js";
 
 const orderTimelineSchema = new Schema(
   {
@@ -30,5 +31,15 @@ const orderTimelineSchema = new Schema(
     timestamps: true,
   },
 );
+
+// Snapshots are shown to both the customer and the provider: never store
+// either party's whole User record (Stripe ids, EIN, balances, login security...).
+orderTimelineSchema.pre("validate", function trimSnapshot(next) {
+  if (this.orderDeatil && typeof this.orderDeatil === "object") {
+    this.orderDeatil = trimOrderSnapshot(this.orderDeatil);
+  }
+  next();
+});
+
 const OrderTimeline = model("OrderTimeline", orderTimelineSchema);
 export default OrderTimeline;

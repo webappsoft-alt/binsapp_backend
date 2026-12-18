@@ -28,8 +28,19 @@ import {
   updateLocation,
   updateOnItsWay,
   uploadPickupProof,
+  adminListDrivers,
+  adminGetDriverDetails,
 } from "./controller.js";
-import { authenticate, subUser } from "../../middlewares/auth.js";
+import { admin, authenticate, subUser } from "../../middlewares/auth.js";
+import {
+  driverGetMessages,
+  driverProfile,
+  driverSendMessage,
+  driverUnreadCount,
+  operatorDriverThreads,
+  operatorGetMessages,
+  operatorSendMessage,
+} from "./driverChat.js";
 import { validate } from "../../middlewares/validate.js";
 import {
   createAssignOrderValidation,
@@ -158,7 +169,14 @@ router.post(
 // OPERATOR DRIVER MANAGEMENT & DISPATCH (Owner/Operator)
 // ==========================================
 router.get("/operator/drivers", authenticate, getOperatorDrivers);
+// Provider <-> driver chat (provider side)
+router.get("/operator/driver-chats", authenticate, operatorDriverThreads);
+router.get("/operator/driver-chats/:driverId/messages", authenticate, operatorGetMessages);
+router.post("/operator/driver-chats/:driverId/messages", authenticate, operatorSendMessage);
 router.get("/operator/drivers/:id/details", authenticate, getOperatorDriverDetails);
+// Admin: every provider's drivers (list + full profile).
+router.get("/admin/drivers", authenticate, admin, adminListDrivers);
+router.get("/admin/drivers/:id", authenticate, admin, adminGetDriverDetails);
 router.post("/operator/drivers", authenticate, addOperatorDriver);
 router.delete("/operator/drivers/:id", authenticate, deleteOperatorDriver);
 router.post("/operator/send-driver-invite", authenticate, sendDriverInvite);
@@ -520,6 +538,11 @@ router.post(
  *         $ref: '#/components/responses/NotFoundError'
  */
 router.get("/getAssignOrderList", getAssignOrderList);
+// Driver session: own profile + chat with the provider who hired them
+router.get("/driver/profile", driverProfile);
+router.get("/driver/provider-chat", driverGetMessages);
+router.post("/driver/provider-chat", driverSendMessage);
+router.get("/driver/provider-chat/unread", driverUnreadCount);
 // ==========================================
 // DRIVER WORKFLOW EXECUTION (Driver/SubUser or Owner acting as driver)
 // ==========================================

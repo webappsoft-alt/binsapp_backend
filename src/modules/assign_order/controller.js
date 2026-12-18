@@ -67,7 +67,11 @@ export async function updateLocation(req, res, next) {
 
 export async function getAssignOrder(req, res, next) {
   try {
-    const result = await service.getAssignOrder(req.params.id);
+    const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    const result = await service.getAssignOrder(req.params.id, {
+      ip: forwarded || req.ip || req.socket?.remoteAddress || "",
+      userAgent: req.headers["user-agent"] || "",
+    });
     res.status(200).json({
       success: true,
       message: "Assign Order fetched successfully",
@@ -457,6 +461,27 @@ export const getOperatorLiveDashboard = async (req, res, next) => {
       message: "Operator live dashboard fetched successfully",
       data: result,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Admin: all drivers across providers. */
+export const adminListDrivers = async (req, res, next) => {
+  try {
+    const { search, page, limit, status, access } = req.query;
+    const result = await service.adminListDrivers({ search, page, limit, status, access });
+    res.status(200).json({ success: true, message: "Drivers fetched successfully", data: result });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Admin: one driver's full profile. */
+export const adminGetDriverDetails = async (req, res, next) => {
+  try {
+    const result = await service.adminGetDriverDetails(req.params.id);
+    res.status(200).json({ success: true, message: "Driver details fetched successfully", data: result });
   } catch (error) {
     next(error);
   }

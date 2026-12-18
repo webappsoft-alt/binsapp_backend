@@ -5,6 +5,7 @@ import Order from "../../models/Order.js";
 import Tier from "../../models/Tier.js";
 import JobSites from "../../models/JobSites.js";
 import { PRICING_ROLES } from "../../utils/orderPricing.js";
+import { toCustomerOrderView, toCustomerOrderViewOne } from "../../utils/customerOrderView.js";
 import { sendEmail } from "../../utils/emailHelper.js";
 import mongoose from "mongoose";
 import logger from "../../config/logger.js";
@@ -202,8 +203,21 @@ export const renteeOrder = async (req, res, next) => {
       query.status = status;
     }
 
-    if (req.query.otherId) {
-      query.user = req.query.otherId;
+    // otherId: another user's orders. Only admins see them all; anyone else
+    // sees only the orders where they were that user's provider (to_id).
+    // Before 2026-12-17 any logged-in user could read anyone's orders here.
+    const otherUser = req.query.otherId ? String(req.query.otherId) : "";
+    // Who is looking decides the prices: the customer (own orders), the
+    // provider (their jobs for that customer) or an admin.
+    let viewerRole = PRICING_ROLES.CUSTOMER;
+    if (otherUser && otherUser !== String(userId)) {
+      if (!mongoose.isValidObjectId(otherUser)) {
+        return res.status(400).json({ success: false, message: "Invalid user id" });
+      }
+      query.user = otherUser;
+      const isAdmin = ["admin", "superadmin"].includes(String(req.user?.role || ""));
+      if (!isAdmin) query.to_id = userId;
+      viewerRole = isAdmin ? PRICING_ROLES.ADMIN : PRICING_ROLES.OWNER;
     } else {
       query.user = userId;
     }
@@ -274,8 +288,12 @@ export const renteeOrder = async (req, res, next) => {
       query,
       parseInt(page),
       parseInt(limit),
-      PRICING_ROLES.CUSTOMER,
+      viewerRole,
     );
+    // The customer's own list: hide the owner's earnings, add isRatedByMe.
+    if (viewerRole === PRICING_ROLES.CUSTOMER && Array.isArray(orders?.orders)) {
+      orders.orders = await toCustomerOrderView(orders.orders, userId);
+    }
     res.status(200).json({
       success: true,
       message: "Orders fetched successfully",
@@ -432,10 +450,9 @@ export const getRenteeOrderById = async (req, res, next) => {
   try {
     const userId = req.user._id;
     const orderId = req.params.id;
-    const order = await orderService.getSingleOrder(
-      orderId,
+    const order = await toCustomerOrderViewOne(
+      await orderService.getSingleOrder(orderId, userId, PRICING_ROLES.CUSTOMER),
       userId,
-      PRICING_ROLES.CUSTOMER,
     );
     res.status(200).json({
       success: true,

@@ -1,4 +1,5 @@
 import { computeSplit } from "./paymentHold.js";
+import { trimOrderSnapshot } from "./publicUserFields.js";
 
 export const PRICING_ROLES = {
   CUSTOMER: "customer",
@@ -118,15 +119,20 @@ export function applyRolePricing(order, role = PRICING_ROLES.CUSTOMER) {
         displayPrice: customerTotal,
       };
     case PRICING_ROLES.CUSTOMER:
-    default:
+    default: {
+      // Customers never see the provider's share. The stored `amount` is the
+      // provider's earnings, so it is replaced with the customer total too.
+      // eslint-disable-next-line no-unused-vars
+      const { ownerEarnings: _hidden, netpayOut: _hiddenPayout, ...customerView } = plain;
       return {
-        ...plain,
-        ...pricingFields,
+        ...customerView,
+        customerTotal,
         price: customerTotal,
         amount: customerTotal,
         displayPrice: customerTotal,
         ...(plain.total_price > 0 ? { total_price: customerTotal } : {}),
       };
+    }
   }
 }
 
@@ -196,6 +202,9 @@ export function formatTimelineEntries(entries, role = PRICING_ROLES.CUSTOMER) {
           pricingRole,
         );
       }
+      // Old entries stored the full customer/provider User records: cut them
+      // to public fields before they leave the server.
+      formatted.orderDeatil = trimOrderSnapshot(formatted.orderDeatil);
     }
     return formatted;
   });
