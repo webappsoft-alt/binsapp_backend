@@ -137,7 +137,7 @@ const who = (reg) =>
 
 function emailShell(inner) {
   return `<div style="font-family:Arial,sans-serif;max-width:560px">${inner}
-    <p style="color:#64748b;font-size:12px;margin-top:24px">${esc(EXPO_EVENT_NAME)} · Dezerland Park, 5250 International Drive, Orlando, FL 32819</p></div>`;
+    <p style="color:#64748b;font-size:12px;margin-top:24px">${esc(EXPO_EVENT_NAME)} · Orlando, FL · Venue to be announced</p></div>`;
 }
 
 async function sendReceivedEmail(reg) {
@@ -179,7 +179,7 @@ async function sendApprovedEmail(reg) {
       <p><img src="cid:${qrCid}" alt="Expo pass QR code" width="220" height="220" style="border:1px solid #e2e8f0;border-radius:8px"/></p>
       <p><a href="${ticketUrl}" style="background:#0EBE3C;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:bold">Open my pass</a></p>
       <p style="color:#64748b;font-size:13px">Reference: ${esc(reg.reference)} · Keep this email — anyone with this QR code can check in with it.
-      Dezerland attractions (go-karts, bowling, arcade, museum, etc.) are sold separately by the venue.</p>`);
+      The exact venue will be emailed to you once it is confirmed.</p>`);
     await sendAdminEmailToUser(
       reg.email,
       `Approved: your BINS APP Expo pass — ${reg.reference}`,
@@ -409,7 +409,7 @@ export async function adminUpdateRegistration(id, { approve, decline, declineRea
       phone: reg.phone,
       kind: "expo_registration_approved",
       refId: reg.reference,
-      body: `BINS APP Expo 2027: You're approved! ${reg.quantity} ${reg.quantity === 1 ? "person" : "people"} · Sat, Mar 6, 2027 · Dezerland Park Orlando. Your QR pass: ${frontendBase()}/expo/ticket/${reg.qrToken} (also emailed). Concert included.`,
+      body: `BINS APP Expo 2027: You're approved! ${reg.quantity} ${reg.quantity === 1 ? "person" : "people"} · Sat, Mar 6, 2027 · Orlando, FL (venue TBA). Your QR pass: ${frontendBase()}/expo/ticket/${reg.qrToken} (also emailed). Concert included.`,
     });
     // Email in the background: the admin gets an answer right away, and the
     // send status (sending / sent / failed) is stored on the registration.

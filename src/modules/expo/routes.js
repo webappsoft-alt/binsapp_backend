@@ -27,6 +27,12 @@ const wrap = (fn) => async (req, res, next) => {
 };
 
 const text = (max) => Joi.string().trim().max(max).allow("");
+/** Logos come from our own /upload-image endpoint (public GCS bucket, uploads/ folder). */
+const uploadedLogo = Joi.string()
+  .trim()
+  .max(400)
+  .pattern(/^https:\/\/storage\.googleapis\.com\/[a-z0-9._-]+\/uploads\/[\w.-]+$/i)
+  .messages({ "string.pattern.base": "Please upload your company logo again." });
 const checkoutSchema = Joi.object({
   kind: Joi.string().valid("booth", "sponsor").required(),
   boothId: Joi.string().trim().max(8).allow("", null),
@@ -38,6 +44,7 @@ const checkoutSchema = Joi.object({
   website: text(200),
   industry: text(60),
   notes: text(1000),
+  logoUrl: uploadedLogo.required().messages({ "any.required": "Please upload your company logo.", "string.empty": "Please upload your company logo." }),
   showPublicly: Joi.boolean().default(false),
   agreeTerms: Joi.boolean().valid(true).required().messages({ "any.only": "Please accept the booking terms." }),
   source: text(60),
@@ -83,6 +90,7 @@ const adminBookingSchema = Joi.object({
   notes: text(1000),
   amount: Joi.number().min(0).max(1000000).allow(null),
   invoiceNumber: text(60),
+  logoUrl: Joi.string().trim().uri({ scheme: ["https"] }).max(400).allow(""),
   showPublicly: Joi.boolean().default(false),
   adminNotes: text(2000),
 });
@@ -173,6 +181,7 @@ router.patch(
       cancel: Joi.boolean(),
       markPaid: Joi.boolean(),
       invoiceNumber: Joi.string().max(60).allow(""),
+      logoUrl: Joi.string().trim().uri({ scheme: ["https"] }).max(400).allow(""),
     }),
   ),
   wrap((req) => expoService.adminUpdate(req.params.id, req.body)),

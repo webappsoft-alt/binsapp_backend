@@ -61,7 +61,7 @@ async function releaseExpiredHolds() {
 /**
  * PS1–PS6 are listed as "Locations Pending Venue Confirmation" (client, Dec 16 2026):
  * nobody can reserve them — online or by admin — until the admin opens
- * Portable Sanitation sales after Dezerland confirms the Pavilion space.
+ * Portable Sanitation sales after the venue confirms the Pavilion space.
  */
 function assertSanitationOpen(booth, cfg) {
   if (booth?.category === "sanitation" && cfg.sanitationSalesEnabled !== true) {
@@ -85,29 +85,41 @@ class ExpoService {
 
   /**
    * Live status of every booth + sold-out sponsorships, for the floor plan.
-   * Company names only appear when the buyer opted in AND admin approved.
+   * A PAID booking shows its logo + company name right away (client
+   * 2026-12-19) unless the buyer opted out or an admin hid it. Holds and
+   * unpaid invoices never show a name.
    */
   async inventory() {
     await releaseExpiredHolds();
     const cfg = await getConfig();
     const active = await ExpoBooking.find(
       { active: true },
-      { inventoryKeys: 1, status: 1, company: 1, showPublicly: 1, publicApproved: 1, kind: 1, sponsorPackage: 1 },
+      { inventoryKeys: 1, status: 1, company: 1, showPublicly: 1, publicApproved: 1, kind: 1, sponsorPackage: 1, paidAt: 1 },
     ).lean();
 
     const booths = {};
     const sponsorsTaken = {};
+    /** Paid sponsorships with no booth (Title, Platinum…), oldest first, for their map spots. */
+    const sponsorBrands = {};
+    active.sort((a, b) => new Date(a.paidAt || 0) - new Date(b.paidAt || 0));
     for (const b of active) {
       const secured = b.status === "paid";
-      const name = secured && b.showPublicly && b.publicApproved ? b.company?.name || null : null;
+      const shown = secured && b.showPublicly && b.publicApproved !== false;
+      const name = shown ? b.company?.name || null : null;
+      const logo = shown ? b.company?.logoUrl || null : null;
+      let hasBooth = false;
       for (const key of b.inventoryKeys) {
         if (key.startsWith("booth:")) {
+          hasBooth = true;
           // hold / processing / invoiced all show as "on hold" — never as secured.
-          booths[key.slice(6)] = { status: secured ? "secured" : "hold", company: name, sponsor: b.kind === "sponsor" ? b.sponsorPackage : null };
+          booths[key.slice(6)] = { status: secured ? "secured" : "hold", company: name, logo, sponsor: b.kind === "sponsor" ? b.sponsorPackage : null };
         } else if (key.startsWith("sponsor:")) {
           const pkg = key.slice(8).split("#")[0];
           sponsorsTaken[pkg] = (sponsorsTaken[pkg] || 0) + 1;
         }
+      }
+      if (b.kind === "sponsor" && !hasBooth && secured && b.sponsorPackage) {
+        (sponsorBrands[b.sponsorPackage] ||= []).push({ company: name, logo });
       }
     }
     const sponsors = Object.fromEntries(
@@ -123,7 +135,7 @@ class ExpoService {
         return [k, { limit, taken, available, soldOut: available === 0 }];
       }),
     );
-    return { booths, sponsors, updatedAt: new Date() };
+    return { booths, sponsors, sponsorBrands, updatedAt: new Date() };
   }
 
   /**
@@ -202,8 +214,10 @@ class ExpoService {
             website: input.website || "",
             industry: input.industry || "",
             notes: input.notes || "",
+            logoUrl: input.logoUrl || "",
           },
           showPublicly: Boolean(input.showPublicly),
+          publicApproved: true,
           tracking: { source: input.source || "", utm: input.utm || {} },
         });
         break;
@@ -340,6 +354,7 @@ class ExpoService {
         body: `BINS APP Expo 2027: We received your payment for ${booking.reference}, but that location was taken meanwhile. Our team will contact you to pick another spot or refund. Please don't pay again.`,
       });
       const needsReview = await ExpoBooking.findById(booking._id);
+      this.sendTeamBookingEmail(needsReview, { needsReview: true });
       await this.sendBookingStatusNotice(needsReview, {
         subject: `Action needed for your Expo booking — ${booking.reference}`,
         title: "We received your payment, but need to review your booking",
@@ -446,6 +461,7 @@ class ExpoService {
       { $set: { confirmationSentAt: new Date() } },
     );
     if (!claimed) return;
+    this.sendTeamBookingEmail(booking);
     track({ path: booking.kind === "sponsor" ? "sponsor" : "exhibitor", step: "complete", utm: booking.tracking?.utm || {} });
     notifyExpoAdmins({
       kind: "expo_booking_paid",
@@ -470,7 +486,8 @@ class ExpoService {
         <strong>Reference:</strong> ${booking.reference}<br/>
         <strong>Amount paid:</strong> ${money(booking.amount)} (${booking.pricePhase === "standard" ? "standard" : "early-bird"} price)</p>
         ${where}
-        <p><strong>Event:</strong> Saturday, March 6, 2027 · Dezerland Park, Orlando, FL</p>
+        <p><strong>Event:</strong> Saturday, March 6, 2027 · Orlando, FL · Venue to be announced</p>
+        ${(booking.boothId || ["title", "platinum"].includes(booking.sponsorPackage)) && booking.showPublicly && booking.publicApproved !== false && booking.company?.logoUrl ? `<p>Your logo is now on your spot on the <a href="${escapeHtml(frontendBase())}/expo#floor-plan">expo floor plan</a>.</p>` : ""}
         <p>Our team will send exhibitor instructions (load-in times, display rules and badges) before the event.
         ${booking.createdByAdmin ? "" : "Your Stripe receipt is sent separately."}</p>
         <p>Questions? Reply to this email or call (407) 250-5860.</p>
@@ -479,6 +496,74 @@ class ExpoService {
     await sendAdminEmailToUser(booking.company.email, `Expo booking confirmed — ${booking.reference}`, true, html).catch((err) =>
       logger.warn("expo.confirmation_email_failed", { reference: booking.reference, err: err?.message }),
     );
+  }
+
+  /**
+   * Email the expo team (client) every paid booking: company info, logo and
+   * payment confirmation. Recipients: EXPO_TEAM_EMAIL (comma-separated),
+   * default info@binsapp.ai. Never throws — a team email must not break a payment.
+   */
+  async sendTeamBookingEmail(booking, { needsReview = false } = {}) {
+    try {
+      if (!booking) return;
+      const to = String(process.env.EXPO_TEAM_EMAIL || "info@binsapp.ai")
+        .split(",")
+        .map((e) => e.trim())
+        .filter(Boolean);
+      if (!to.length) return;
+      const c = booking.company || {};
+      const row = (k, v) =>
+        v ? `<tr><td style="padding:6px 12px 6px 0;color:#64748b;white-space:nowrap;vertical-align:top">${k}</td><td style="padding:6px 0;color:#0f172a;font-weight:600">${v}</td></tr>` : "";
+      const method = booking.createdByAdmin
+        ? `Marked paid by admin${booking.invoiceNumber ? ` · invoice ${escapeHtml(booking.invoiceNumber)}` : ""}`
+        : "Stripe Checkout";
+      const pi = booking.stripePaymentIntentId
+        ? `<a href="https://dashboard.stripe.com/payments/${escapeHtml(booking.stripePaymentIntentId)}">${escapeHtml(booking.stripePaymentIntentId)}</a>`
+        : "";
+      const paidAt = booking.paidAt ? new Date(booking.paidAt).toLocaleString("en-US", { timeZone: "America/New_York" }) + " ET" : "";
+      const logo = c.logoUrl
+        ? `<p style="margin:16px 0"><img src="${escapeHtml(c.logoUrl)}" alt="${escapeHtml(c.name)} logo" style="max-width:220px;max-height:120px;border:1px solid #e2e8f0;border-radius:8px;padding:8px;background:#fff"/><br/><a href="${escapeHtml(c.logoUrl)}" style="font-size:12px">Open logo file</a></p>`
+        : `<p style="color:#b45309">No logo uploaded.</p>`;
+      const where = booking.boothId ? ` · ${escapeHtml(booking.boothId)}` : "";
+      const html = `
+        <div style="font-family:Arial,sans-serif;max-width:600px">
+          <h2 style="color:${needsReview ? "#b91c1c" : "#0EBE3C"};margin-bottom:4px">${needsReview ? "Paid — but the location was taken (needs review)" : "New Expo booking paid"}</h2>
+          <p style="margin-top:0;color:#334155">${escapeHtml(booking.label)}${where} · <strong>${money(booking.amount)}</strong></p>
+          ${logo}
+          <h3 style="margin:18px 0 6px">Payment confirmation</h3>
+          <table style="border-collapse:collapse;font-size:14px">
+            ${row("Status", needsReview ? "Paid · needs review (refund or reassign)" : "Paid · secured")}
+            ${row("Amount", `${money(booking.amount)} (${booking.pricePhase === "standard" ? "standard" : "early-bird"} price)`)}
+            ${row("Method", method)}
+            ${row("Paid at", paidAt)}
+            ${row("Stripe payment", pi)}
+            ${row("Reference", escapeHtml(booking.reference))}
+          </table>
+          <h3 style="margin:18px 0 6px">Exhibitor</h3>
+          <table style="border-collapse:collapse;font-size:14px">
+            ${row("Company", escapeHtml(c.name))}
+            ${row("Contact", escapeHtml(c.contactName))}
+            ${row("Email", c.email ? `<a href="mailto:${escapeHtml(c.email)}">${escapeHtml(c.email)}</a>` : "")}
+            ${row("Phone", escapeHtml(c.phone))}
+            ${row("Website", escapeHtml(c.website))}
+            ${row("Industry", escapeHtml(c.industry))}
+            ${row("Notes", escapeHtml(c.notes))}
+            ${row("Logo on floor plan", booking.showPublicly ? (booking.publicApproved !== false ? "Yes — shown now" : "Hidden by admin") : "No (buyer opted out)")}
+          </table>
+          <p style="margin-top:20px"><a href="${escapeHtml(frontendBase())}/expo#floor-plan" style="background:#0EBE3C;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;font-weight:bold">View floor plan</a></p>
+          <p style="color:#64748b;font-size:12px">Manage it in Admin → Expo Bookings.</p>
+        </div>`;
+      const subject = `${needsReview ? "[Needs review] " : ""}Expo booking paid — ${c.name || "Exhibitor"} · ${booking.boothId || booking.label} · ${money(booking.amount)}`;
+      await Promise.all(
+        to.map((addr) =>
+          sendAdminEmailToUser(addr, subject, true, html).catch((err) =>
+            logger.warn("expo.team_email_failed", { reference: booking.reference, err: err?.message }),
+          ),
+        ),
+      );
+    } catch (err) {
+      logger.warn("expo.team_email_failed", { reference: booking?.reference, err: err?.message });
+    }
   }
 
   async sendCancellationNotice(booking, { paid = false } = {}) {
@@ -634,8 +719,10 @@ class ExpoService {
             website: input.website || "",
             industry: input.industry || "",
             notes: input.notes || "",
+            logoUrl: input.logoUrl || "",
           },
           showPublicly: Boolean(input.showPublicly),
+          publicApproved: true,
           adminNotes: input.adminNotes || "",
           tracking: { source: "admin" },
         });
@@ -654,9 +741,10 @@ class ExpoService {
     throw new ConflictError(booth ? `${booth.id} is already held or secured.` : `${label} is no longer available.`);
   }
 
-  async adminUpdate(id, { publicApproved, adminNotes, cancel, markPaid, invoiceNumber } = {}) {
+  async adminUpdate(id, { publicApproved, adminNotes, cancel, markPaid, invoiceNumber, logoUrl } = {}) {
     const booking = await ExpoBooking.findById(id);
     if (!booking) throw new NotFoundError("Booking not found.");
+    if (typeof logoUrl === "string") booking.company.logoUrl = logoUrl;
     if (typeof publicApproved === "boolean") booking.publicApproved = publicApproved;
     if (typeof adminNotes === "string") booking.adminNotes = adminNotes;
     if (typeof invoiceNumber === "string") booking.invoiceNumber = invoiceNumber;

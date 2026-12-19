@@ -33,11 +33,16 @@ const expoBookingSchema = new mongoose.Schema(
       website: { type: String, default: "", trim: true },
       industry: { type: String, default: "", trim: true },
       notes: { type: String, default: "", trim: true },
+      /** Logo uploaded at checkout (or by admin) — shown on the floor plan once paid. */
+      logoUrl: { type: String, default: "", trim: true },
     },
-    /** Buyer agreed to show their company name on the public floor plan. */
+    /** Buyer agreed to show their logo + company name on the public floor plan. */
     showPublicly: { type: Boolean, default: false },
-    /** Admin approved showing it (name appears only when both are true). */
-    publicApproved: { type: Boolean, default: false },
+    /**
+     * Admin "show on plan" switch. Client 2026-12-19: a paid spot must show the
+     * buyer's logo right away, so new bookings start approved; admin can hide it.
+     */
+    publicApproved: { type: Boolean, default: true },
 
     /**
      * hold        – checkout started, booth reserved for a short time
